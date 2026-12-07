@@ -122,11 +122,24 @@ ROS_WS=~/workspace ./run.sh field site:=concrete_lawn.yaml
 | `camera:=false` | `true` | No camera |
 | `gnss:=false` | `true` | Do not start the RTK bridge |
 | `lidar_port:=/dev/ttyUSB0` | `/dev/ttyUSB0` | LiDAR serial port |
-| `ntrip_mount:=RTXNet-RTCM32` | `RTXNet-RTCM32` | RTK correction stream |
+| `rtk_source:=gs18` | `vicpos` | RTK correction source |
+| `ntrip_mount:=RTXNet-RTCM32` | `RTXNet-RTCM32` | VicPos NTRIP mountpoint |
 
 `run.sh field` brings up `can0`, then starts the navigator, CAN bridge, IMU driver, RTK GNSS, LiDAR
 and dashboard. Do not also start RTK GPS from the team's dashboard (port 5000): only one program
 can use the GNSS serial port.
+
+#### Use a GS18 base station
+
+Connect the LattePanda to the GS18 Wi-Fi. Get the caster IP address, TCP port and mountpoint from the base operator.
+If the caster requires authentication, confirm that the rover's `rtk_gps_bridge.py` can use the GS18 credentials.
+
+```bash
+ROS_WS=~/workspace ./run.sh field site:=concrete_lawn.yaml rtk_source:=gs18 \
+  gs18_host:=BASE_IP gs18_port:=BASE_PORT gs18_mount:=MOUNTPOINT
+```
+
+Check that the LG290P reports RTK Fixed. Omit `rtk_source:=gs18` to use VicPos with its local proxy.
 
 ### Dashboard
 
