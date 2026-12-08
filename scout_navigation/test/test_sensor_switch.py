@@ -75,3 +75,25 @@ def test_missing_lidar_and_a_crashed_sensor_are_errors(make_switch):
     time.sleep(0.2)
     switch.watch()
     assert switch.state['imu']['stage'] == 'error' and not switch.state['imu']['on']
+
+
+def test_ros_parameters_of_any_type_are_accepted():
+    """A launch file passes imu:=true as a bool and nmea_port:=12345 as an int: both switches must start."""
+    from scout_navigation import rtk_switch
+    context = rclpy.Context()
+    rclpy.init(context=context, args=['--ros-args', '-p', 'imu:=false', '-p', 'lidar:=false',
+                                      '-p', 'nmea_port:=12345', '-p', 'switch_wifi:=false', '-p', 'source:=off'])
+    try:
+        sensors = sensor_switch.SensorSwitch.__new__(sensor_switch.SensorSwitch)
+        rclpy.node.Node.__init__(sensors, 'sensor_switch_types', context=context)
+        values = {name: sensor_switch.text(sensors.declare_parameter(name, default, sensor_switch.ANY_TYPE).value)
+                  for name, default in sensor_switch.SETTINGS.items()}
+        assert values['imu'] == 'false' and values['lidar'] == 'false'
+        rtk = rclpy.node.Node('rtk_switch_types', context=context)
+        values = {name: rtk_switch.text(rtk.declare_parameter(name, default, rtk_switch.ANY_TYPE).value)
+                  for name, default in rtk_switch.SETTINGS.items()}
+        assert values['nmea_port'] == '12345' and values['switch_wifi'] == 'false'
+        sensors.destroy_node()
+        rtk.destroy_node()
+    finally:
+        rclpy.shutdown(context=context)

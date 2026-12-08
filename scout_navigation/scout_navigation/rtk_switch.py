@@ -23,6 +23,7 @@ import threading
 import time
 
 import rclpy
+from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.node import Node
 from std_msgs.msg import String
 
@@ -64,10 +65,19 @@ def reachable(host, port, timeout=2.0):
         return False
 
 
+ANY_TYPE = ParameterDescriptor(dynamic_typing=True)
+
+
+def text(value):
+    """A parameter value as these settings hold it: true / false for booleans, else str()."""
+    return ('true' if value else 'false') if isinstance(value, bool) else str(value)
+
 class RtkSwitch(Node):
     def __init__(self):
         super().__init__('rtk_switch')
-        self.settings = {name: str(self.declare_parameter(name, default).value) for name, default in SETTINGS.items()}
+        # Any type: a launch file or -p turns "true" into a bool and "12345" into an int; kept as text here
+        self.settings = {name: text(self.declare_parameter(name, default, ANY_TYPE).value)
+                         for name, default in SETTINGS.items()}
         self.source, self.target = None, self.settings['source']
         self.stage, self.message, self.since = 'starting', '', time.time()
         self.caster_ok, self.processes = None, []
