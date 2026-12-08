@@ -22,7 +22,7 @@
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
-  body { background: var(--bg); color: var(--text); display: grid; grid-template-rows: 56px 1fr;
+  body { background: var(--bg); color: var(--text); display: grid; grid-template-rows: 78px 1fr;
     font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
   header { display: flex; align-items: center; gap: 10px; padding: 0 20px; }
   header h1 { font-size: 16px; font-weight: 600; margin: 0 auto 0 0; letter-spacing: -.01em; }
@@ -70,16 +70,17 @@
   .log .meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   #saveLog { background: #e8ebef; color: var(--text); font-weight: 500; padding: 8px; margin-top: 5px; }
   #saveLog:disabled { opacity: .45; cursor: not-allowed; }
-  .base { border-top: 1px solid var(--border); padding-top: 12px; display: flex; flex-direction: column; gap: 6px; }
-  .base .head { display: flex; align-items: center; gap: 8px; }
-  .base .head i { width: 8px; height: 8px; border-radius: 50%; background: #c9ccd1; flex: none; }
-  .base .run { font-size: 13px; font-weight: 600; margin-left: auto; }
-  .base .meta { font-size: 12px; color: var(--muted); }
-  .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-  .seg button { background: #e8ebef; color: var(--text); font-weight: 500; padding: 9px; }
+  /* RTK base buttons, just below the RTK pill */
+  .rtkbox { display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
+  .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 2px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--card); }
+  .seg button { background: transparent; color: var(--muted); font-size: 11px; font-weight: 500; padding: 3px 8px;
+    border-radius: 999px; white-space: nowrap; }
   .seg button.active { background: var(--blue); color: #fff; font-weight: 600; }
-  .seg button:disabled { opacity: .45; cursor: not-allowed; }
-  .seg button.active:disabled { opacity: .8; }
+  .seg button.switching { background: var(--amber); color: #fff; }
+  .seg button:disabled { cursor: not-allowed; }
+  .seg button:disabled:not(.active):not(.switching) { opacity: .5; }
+  .seg.error { border-color: var(--red); }
   .plots { position: relative; padding-top: 32px; }
   #imuTab { position: absolute; top: 6px; right: 12px; z-index: 1; font-size: 12px; font-weight: 500; padding: 4px 11px;
     border-radius: 999px; border: 1px solid var(--border); background: var(--card); color: var(--muted); }
@@ -95,7 +96,13 @@
   <h1>TEMRover Survey</h1>
   <span class="pill" id="link"><i></i>link</span>
   <span class="pill" id="gpsPill" title="GPS receiver: position fix on /gps/fix"><i></i><b>GPS</b></span>
-  <span class="pill" id="rtkPill" title="RTK corrections in use: fixed (cm), float (dm), none (standalone)"><i></i><b>RTK</b></span>
+  <div class="rtkbox" id="rtkBox">
+    <span class="pill" id="rtkPill" title="RTK corrections in use: fixed (cm), float (dm), none (standalone)"><i></i><b>RTK</b></span>
+    <div class="seg" id="baseSeg" title="RTK base station: available while the rover software runs (./run.sh field)">
+      <button id="baseVicpos" disabled>UniMelb</button>
+      <button id="baseGs18" disabled>GS18</button>
+    </div>
+  </div>
   <span class="pill" id="imuPill" title="IMU data arriving (/imu/gyr_cal or /imu/data)"><i></i><b>IMU</b></span>
   <span class="pill" id="roverPill" title="Scout chassis over CAN: wheel odometry on /odom"><i></i><b>Rover</b></span>
   <a class="pill" id="loupePill" target="_blank" rel="noopener" title="EM Loupe instrument on the Ethernet (loupe_link)"><i></i><b>Loupe</b></a>
@@ -135,14 +142,6 @@
         <button id="start">Start survey</button>
         <button id="stop">Emergency stop</button>
         <button id="resetHeading" title="The EKF heading starts again from 0° here; the IMU is not reset">Reset EKF orientation</button>
-      </div>
-      <div class="base">
-        <div class="head"><i id="baseDot"></i><span class="k">RTK base station</span><span class="run" id="baseState">switch not running</span></div>
-        <div class="seg">
-          <button id="baseVicpos" disabled>UniMelb (VicPOS)</button>
-          <button id="baseGs18" disabled>GS18</button>
-        </div>
-        <div class="meta" id="baseMeta">Available while the rover software runs (./run.sh field)</div>
       </div>
       <div class="log">
         <div class="head" id="logHead"><i></i><span class="k">Path log</span><span class="run" id="logRun">not running</span></div>
@@ -302,27 +301,19 @@ function renderBase() {
   const surveying = !!(state.status && state.status.mode === 'autonomous');
   for (const [id, source] of [['baseVicpos', 'vicpos'], ['baseGs18', 'gs18']]) {
     const button = document.getElementById(id);
-    button.classList.toggle('active', live && (busy ? r.target : r.source) === source);
+    button.classList.toggle('active', live && !busy && r.source === source);
+    button.classList.toggle('switching', busy && r.target === source);
     button.disabled = !live || busy || surveying;
   }
-  const dot = document.getElementById('baseDot'), text = document.getElementById('baseState'), meta = document.getElementById('baseMeta');
-  if (!live) {
-    dot.style.background = '#c9ccd1'; text.textContent = 'switch not running';
-    meta.textContent = 'Available while the rover software runs (./run.sh field)';
-    return;
-  }
-  const name = BASE_NAMES[busy ? r.target : r.source] || BASE_NAMES[r.target] || '—';
-  if (r.stage === 'error') {
-    dot.style.background = 'var(--red)'; text.textContent = 'error';
-    meta.textContent = r.message;
-  } else if (busy) {
-    dot.style.background = 'var(--amber)'; text.textContent = `switching to ${name}`;
-    meta.textContent = r.message || r.stage;
-  } else {
-    dot.style.background = 'var(--green)'; text.textContent = `${name} · running`;
-    meta.textContent = `Wi-Fi: ${r.wifi || 'none'} · caster ${r.caster_ok ? 'answering' : 'not answering yet'}`
-      + (r.message ? ` · ${r.message}` : '') + (surveying ? ' · pause the survey to switch' : '');
-  }
+  const seg = document.getElementById('baseSeg');
+  seg.classList.toggle('error', live && r.stage === 'error');
+  let tip;
+  if (!live) tip = 'RTK base station: available while the rover software runs (./run.sh field)';
+  else if (r.stage === 'error') tip = `RTK base: error · ${r.message}`;
+  else if (busy) tip = `RTK base: switching to ${BASE_NAMES[r.target]} · ${r.message || r.stage}`;
+  else tip = `RTK base: ${BASE_NAMES[r.source]} · Wi-Fi ${r.wifi || 'none'} · caster ${r.caster_ok ? 'answering' : 'not answering yet'}`
+    + (r.message ? ` · ${r.message}` : '') + (surveying ? ' · pause the survey to switch' : '');
+  seg.title = tip;
 }
 setInterval(renderBase, 1000);
 function selectBase(source) {
