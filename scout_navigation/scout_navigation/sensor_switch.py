@@ -40,6 +40,7 @@ def text(value):
     """A parameter value as these settings hold it: true / false for booleans, else str()."""
     return ('true' if value else 'false') if isinstance(value, bool) else str(value)
 
+
 class SensorSwitch(Node):
     def __init__(self):
         super().__init__('sensor_switch')
