@@ -1,0 +1,196 @@
+"""EM Loupe link: reach the Loupe instrument's own web dashboard through the LattePanda.
+
+The Loupe is cabled to the LattePanda's Ethernet (through the switch with the laptop and the Picos) and serves
+its dashboard on its own address (10.x.x.x). The laptop usually reaches the LattePanda some other way (Tailscale,
+Wi-Fi, the cable), so this node forwards a port on the LattePanda straight to the Loupe:
+
+    http://<lattepanda>:8090/   ->   http://<loupe address>:<loupe port>/
+
+It forwards plain TCP, so everything the page does (HTTP, websockets, downloads) passes through unchanged.
+The Loupe's page (lighttpd, port 80) opens its live connections (websockets /Worker and /Project) on port
+50800 of whatever address the browser used, so that port is forwarded too, under the same number
+(extra_ports / LOUPE_EXTRA_PORTS); without it the page loads but stays empty.
+It also checks every 2 s that the Loupe answers and publishes loupe/status (std_msgs/String, JSON) for the
+rover dashboard's Loupe pill, which links to the forwarded page.
+
+Where the Loupe is comes from ~/.config/tem-rover/loupe.conf, written by loupe_setup.sh (LOUPE_HOST,
+LOUPE_PORT, LOUPE_SCHEME, LOUPE_EXTRA_PORTS), or from the parameters, which win when set.
+"""
+import asyncio
+import json
+import os
+import socket
+import threading
+import time
+
+CONFIG = '~/.config/tem-rover/loupe.conf'
+
+
+def read_config(path=CONFIG):
+    """KEY=value lines (shell style, # comments) -> dict; {} when the file is missing."""
+    values = {}
+    try:
+        with open(os.path.expanduser(path)) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith('#') and '=' in line:
+                    key, value = line.split('=', 1)
+                    values[key.strip()] = value.strip().strip('"\'')
+    except OSError:
+        pass
+    return values
+
+
+def probe(host, port, timeout=1.0):
+    """Round-trip time in ms of a TCP connect to host:port, or None when it does not answer."""
+    start = time.monotonic()
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return (time.monotonic() - start) * 1000.0
+    except OSError:
+        return None
+
+
+class Forwarder:
+    """Plain TCP forwarding from listen_port on this machine to host:port, in its own thread."""
+
+    def __init__(self, host, port, listen_port, bind='0.0.0.0'):
+        self.host, self.port, self.listen_port, self.bind = host, port, listen_port, bind
+        self.clients = 0
+        self.error = None
+        self.loop = asyncio.new_event_loop()
+        self.ready = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+        self.ready.wait(5.0)
+        return self.error is None
+
+    def run(self):
+        asyncio.set_event_loop(self.loop)
+        try:
+            self.server = self.loop.run_until_complete(
+                asyncio.start_server(self.handle, self.bind, self.listen_port, reuse_address=True))
+        except OSError as error:
+            self.error = str(error)
+            self.ready.set()
+            return
+        self.ready.set()
+        self.loop.run_forever()
+
+    async def handle(self, client_reader, client_writer):
+        try:
+            loupe_reader, loupe_writer = await asyncio.wait_for(
+                asyncio.open_connection(self.host, self.port), timeout=3.0)
+        except (OSError, asyncio.TimeoutError):
+            client_writer.close()
+            return
+        self.clients += 1
+        try:
+            await asyncio.gather(self.pipe(client_reader, loupe_writer), self.pipe(loupe_reader, client_writer))
+        finally:
+            self.clients -= 1
+
+    @staticmethod
+    async def pipe(reader, writer):
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                writer.write(data)
+                await writer.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            try:
+                writer.close()
+            except (ConnectionError, OSError, RuntimeError):
+                pass
+
+    def stop(self):
+        if self.loop.is_running():
+            self.loop.call_soon_threadsafe(self.server.close)
+            self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(2.0)
+
+
+def main(args=None):
+    import rclpy
+    from rclpy.node import Node
+    from std_msgs.msg import String
+
+    class LoupeLink(Node):
+        def __init__(self):
+            super().__init__('loupe_link')
+            config_path = self.declare_parameter('config', CONFIG).value
+            config = read_config(config_path)
+            self.host = self.declare_parameter('host', '').value or config.get('LOUPE_HOST', '')
+            self.port = int(self.declare_parameter('port', 0).value or config.get('LOUPE_PORT', 80))
+            self.scheme = self.declare_parameter('scheme', '').value or config.get('LOUPE_SCHEME', 'http')
+            self.listen_port = int(self.declare_parameter('listen_port', 8090).value)
+            extra = self.declare_parameter('extra_ports', '').value or config.get('LOUPE_EXTRA_PORTS', '50800')
+            self.extra_ports = [int(p) for p in str(extra).replace(',', ' ').split()]
+            self.publisher = self.create_publisher(String, 'loupe/status', 1)
+            self.forwarders, self.latency, self.last_seen = [], None, None
+            if not self.host:
+                self.get_logger().warn(f'Loupe not set up: no LOUPE_HOST in {config_path}. Run loupe_setup.sh')
+            else:
+                # The page on listen_port; the page's websocket ports under their own numbers
+                for listen, target in [(self.listen_port, self.port)] + [(p, p) for p in self.extra_ports]:
+                    forwarder = Forwarder(self.host, target, listen)
+                    self.forwarders.append(forwarder)
+                    if forwarder.start():
+                        self.get_logger().info(f'Forwarding port {listen} -> {self.host}:{target}')
+                    else:
+                        self.get_logger().error(f'Cannot listen on port {listen}: {forwarder.error}')
+                self.get_logger().info(f'Loupe dashboard: {self.scheme}://<this machine>:{self.listen_port}/')
+            self.forwarder = self.forwarders[0] if self.forwarders else None
+            self.checking = threading.Lock()
+            self.create_timer(2.0, self.check)
+            self.check()
+
+        def check(self):
+            # The probe can take up to 1 s; run it beside the executor so status publishing never stalls
+            if self.host and self.checking.acquire(blocking=False):
+                threading.Thread(target=self.probe_now, daemon=True).start()
+            self.publish()
+
+        def probe_now(self):
+            try:
+                self.latency = probe(self.host, self.port)
+                if self.latency is not None:
+                    self.last_seen = time.time()
+            finally:
+                self.checking.release()
+
+        def publish(self):
+            status = {
+                'configured': bool(self.host), 'host': self.host, 'port': self.port, 'scheme': self.scheme,
+                'reachable': self.latency is not None,
+                'latency_ms': round(self.latency, 1) if self.latency is not None else None,
+                'last_seen': self.last_seen, 'proxy_port': self.listen_port,
+                'proxy_ok': bool(self.forwarders) and all(f.error is None for f in self.forwarders),
+                'proxy_error': '; '.join(f'port {f.listen_port}: {f.error}'
+                                         for f in self.forwarders if f.error) or None,
+                'clients': sum(f.clients for f in self.forwarders), 'extra_ports': self.extra_ports,
+            }
+            self.publisher.publish(String(data=json.dumps(status)))
+
+    rclpy.init(args=args)
+    node = LoupeLink()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for forwarder in node.forwarders:
+            forwarder.stop()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

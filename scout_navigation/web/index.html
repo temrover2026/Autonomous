@@ -3,7 +3,12 @@
      Reads: survey_status (also the EKF, IMU Kalman and magnetometer headings), the IMU topics of imu_processing
      (/imu/heading_kalman, /imu/heading/gyro, /imu/heading/mag, /imu/gyr_cal: yaw rate, and roll/pitch from its
      accelerometer), survey_lines, survey_path, driven_route, estimated_pose, scan, obstacle_points, gps/fix.
-     Writes: survey_mode (Start / Pause), emergency_stop and reset_heading (Reset orientation). -->
+     The map also shows where the rover will be in PREDICT_S seconds (from survey_status measured_speed and
+     yaw_rate) and the pure-pursuit point it steers to (survey_status lookahead).
+     path_log (path_logger): the saved real path, saved predicted positions and the prediction error.
+     loupe/status (loupe_link): the Loupe pill, which links to the Loupe's own dashboard on port 8090.
+     Writes: survey_mode (Start / Pause), emergency_stop, reset_heading (Reset orientation) and
+     path_log/save (Save summary and plot now). -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -26,6 +31,9 @@
   .pill.on i { background: var(--green); }
   .pill.warn i { background: var(--amber); }
   .pill.bad i { background: var(--red); }
+  a.pill { text-decoration: none; }
+  a.pill[href] { cursor: pointer; color: var(--text); }
+  a.pill[href]:hover { border-color: var(--blue); }
   #clock { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; margin-left: 6px; }
   main { display: grid; grid-template-columns: 1fr 340px; gap: 14px; padding: 0 20px 20px; min-height: 0; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 1px 2px rgba(16, 24, 40, .04); min-height: 0; }
@@ -53,6 +61,14 @@
   #stop.resume { background: var(--green); }
   #resetHeading { grid-column: 1 / -1; background: #e8ebef; color: var(--text); font-weight: 500; padding: 10px; }
   #resetHeading:disabled { opacity: .45; cursor: not-allowed; }
+  .log { border-top: 1px solid var(--border); padding-top: 12px; display: flex; flex-direction: column; gap: 3px; }
+  .log .head { display: flex; align-items: center; gap: 8px; }
+  .log .head i { width: 8px; height: 8px; border-radius: 50%; background: #c9ccd1; flex: none; }
+  .log .head.on i { background: var(--green); }
+  .log .run { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; margin-left: auto; }
+  .log .meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #saveLog { background: #e8ebef; color: var(--text); font-weight: 500; padding: 8px; margin-top: 5px; }
+  #saveLog:disabled { opacity: .45; cursor: not-allowed; }
   @media (max-width: 900px) {
     main { grid-template-columns: 1fr; grid-template-rows: auto auto; }
     .left { grid-template-rows: 60vh 240px; }
@@ -67,6 +83,7 @@
   <span class="pill" id="rtkPill" title="RTK corrections in use: fixed (cm), float (dm), none (standalone)"><i></i><b>RTK</b></span>
   <span class="pill" id="imuPill" title="IMU data arriving (/imu/gyr_cal or /imu/data)"><i></i><b>IMU</b></span>
   <span class="pill" id="roverPill" title="Scout chassis over CAN: wheel odometry on /odom"><i></i><b>Rover</b></span>
+  <a class="pill" id="loupePill" target="_blank" rel="noopener" title="EM Loupe instrument on the Ethernet (loupe_link)"><i></i><b>Loupe</b></a>
   <span id="clock"></span>
 </header>
 <main>
@@ -81,6 +98,7 @@
       <canvas id="headingPlot"></canvas>
       <canvas id="imuPlot"></canvas>
       <canvas id="tiltPlot"></canvas>
+      <canvas id="predictionPlot"></canvas>
     </div>
   </div>
   <aside>
@@ -101,6 +119,12 @@
         <button id="start">Start survey</button>
         <button id="stop">Emergency stop</button>
         <button id="resetHeading" title="The EKF heading starts again from 0° here; the IMU is not reset">Reset EKF orientation</button>
+      </div>
+      <div class="log">
+        <div class="head" id="logHead"><i></i><span class="k">Path log</span><span class="run" id="logRun">not running</span></div>
+        <div class="meta" id="logMeta">Saves the real and predicted path; on with path_log:=true</div>
+        <div class="meta" id="logError"></div>
+        <button id="saveLog" disabled title="Write the summary, prediction check and plot now; recording carries on">Save summary and plot now</button>
       </div>
     </div>
   </aside>
@@ -193,7 +217,7 @@ topic('/obstacle_points', 'sensor_msgs/PointCloud2', 200).subscribe(m => {
 });
 // Connection pills: GPS, RTK, IMU and rover. Each is grey when its data has not arrived for STALE_MS.
 const STALE_MS = 3000;
-const seen = { gps: 0, imu: 0, rover: 0, fix: null };
+const seen = { gps: 0, imu: 0, rover: 0, fix: null, loupe: 0, loupeStatus: null };
 const setStatusPill = (id, level, text) => {
   const pill = document.getElementById(id);
   pill.classList.remove('on', 'warn', 'bad');
@@ -203,6 +227,27 @@ const setStatusPill = (id, level, text) => {
 topic('/gps/fix', 'sensor_msgs/NavSatFix', 500).subscribe(m => { seen.gps = Date.now(); seen.fix = m; });
 for (const name of ['/imu/gyr_cal', '/imu/data']) topic(name, 'sensor_msgs/Imu', 500).subscribe(() => { seen.imu = Date.now(); });
 topic('/odom', 'nav_msgs/Odometry', 500).subscribe(() => { seen.rover = Date.now(); });
+// EM Loupe (loupe_link): whether it answers on the Ethernet; the pill opens its own dashboard through the LattePanda
+topic('/loupe/status', 'std_msgs/String').subscribe(m => { seen.loupe = Date.now(); seen.loupeStatus = JSON.parse(m.data); });
+function renderLoupe(fresh) {
+  const pill = document.getElementById('loupePill'), l = seen.loupeStatus;
+  let level = '', text = 'Loupe · off', title = 'loupe_link is not running (./run.sh field starts it)', link = null;
+  if (fresh(seen.loupe || 0) && l) {
+    if (!l.configured) {
+      text = 'Loupe · not set up'; title = 'On the LattePanda, run: sudo ./loupe_setup.sh';
+    } else if (!l.proxy_ok) {
+      level = 'warn'; text = 'Loupe · port busy'; title = `Port ${l.proxy_port} on the LattePanda is taken: ${l.proxy_error}`;
+    } else if (l.reachable) {
+      level = 'on'; text = 'Loupe ↗'; link = `${l.scheme}://${host}:${l.proxy_port}/`;
+      title = `Open the Loupe's dashboard (${l.host}:${l.port}, ${l.latency_ms} ms) through the LattePanda`;
+    } else {
+      level = 'bad'; text = 'Loupe · no reply'; title = `No answer from ${l.host}:${l.port}: cable, power, or address changed?`;
+    }
+  }
+  setStatusPill('loupePill', level, text);
+  pill.title = title;
+  if (link) pill.href = link; else pill.removeAttribute('href');
+}
 function renderConnections() {
   const now = Date.now(), fresh = at => now - at < STALE_MS, fix = seen.fix;
   if (!fresh(seen.gps)) {
@@ -218,9 +263,39 @@ function renderConnections() {
   }
   setStatusPill('imuPill', fresh(seen.imu) ? 'on' : '', fresh(seen.imu) ? 'IMU' : 'IMU · no data');
   setStatusPill('roverPill', fresh(seen.rover) ? 'on' : '', fresh(seen.rover) ? 'Rover' : 'Rover · not connected');
+  renderLoupe(fresh);
 }
 setInterval(renderConnections, 1000);
 renderConnections();
+// Path log (path_logger node): the real path and the predicted positions it saves, and how far off they were
+const LOG_STALE_MS = 5000;
+const pathLog = { data: null, at: 0 };
+const logSaveTopic = topic('/path_log/save', 'std_msgs/Empty');
+const logLive = () => pathLog.data && Date.now() - pathLog.at < LOG_STALE_MS;
+topic('/path_log', 'std_msgs/String').subscribe(m => { pathLog.data = JSON.parse(m.data); pathLog.at = Date.now(); renderPathLog(); });
+const metres = v => (v === null || v === undefined) ? '—' : `${v.toFixed(2)} m`;
+function renderPathLog() {
+  const d = pathLog.data, live = logLive();
+  document.getElementById('logHead').classList.toggle('on', !!live);
+  document.getElementById('saveLog').disabled = !live;
+  if (!d) return;
+  const minutes = Math.floor(d.seconds / 60), seconds = Math.round(d.seconds % 60);
+  const run = document.getElementById('logRun');
+  run.textContent = live ? `saving · ${d.run}` : `stopped · ${d.run}`;
+  run.title = d.folder;
+  document.getElementById('logMeta').textContent =
+    `${minutes} min ${seconds} s · ${d.samples} samples · ${d.driven.toFixed(1)} m driven` + (d.saved_at ? ` · saved ${d.saved_at}` : '');
+  document.getElementById('logError').textContent = d.checked
+    ? `Predicted vs real: now ${metres(d.error_now)} · mean ${metres(d.error_mean)} · 95 % ${metres(d.error_p95)}`
+    : 'Prediction error: waiting for the rover to move';
+}
+setInterval(renderPathLog, 1000);
+document.getElementById('saveLog').onclick = () => {
+  logSaveTopic.publish({});
+  const button = document.getElementById('saveLog');
+  button.textContent = 'Saving…';
+  setTimeout(() => { button.textContent = 'Save summary and plot now'; }, 2000);
+};
 topic('/survey_status', 'std_msgs/String', 100).subscribe(m => { state.status = JSON.parse(m.data); renderStatus(); recordHeadings(); });
 // EKF, IMU Kalman and magnetometer headings (deg anticlockwise from east, map frame) over the last minute
 const HEADING_WINDOW = 60;
@@ -329,6 +404,60 @@ function drawVehicle(X, Y, scale, x, y, heading, body, wheel, wheels, extra) {
   ctx.fillRect(-body[0] / 2, -body[1] / 2, body[0], body[1]); ctx.strokeRect(-body[0] / 2, -body[1] / 2, body[0], body[1]);
   if (extra) extra();
   ctx.restore();
+}
+
+// Predicted position: where the rover will be in PREDICT_S seconds at its measured speed and turn rate
+// (constant-turn model from the EKF pose, so the curve bends in turns), and the pure-pursuit point it steers to
+const PREDICT_S = 3;
+const PREDICT_COLOUR = '#7c4dff', TARGET_COLOUR = '#00897b';   // teal: unlike the orange Tx track
+function predictedPath() {
+  const s = state.status, p = state.pose;
+  if (!s || !p) return null;
+  const v = s.measured_speed !== undefined ? s.measured_speed : s.speed, w = s.yaw_rate || 0;
+  if (Math.abs(v) < 0.05 && Math.abs(w) < 0.02) return null;          // standing still: nothing to predict
+  const points = [], dt = 0.1;
+  let x = p.x, y = p.y, yaw = p.yaw;
+  for (let t = 0; t <= PREDICT_S + 1e-9; t += dt) {
+    points.push([x, y]);
+    x += v * Math.cos(yaw) * dt; y += v * Math.sin(yaw) * dt; yaw += w * dt;
+  }
+  return points;
+}
+function drawPrediction(X, Y, scale) {
+  const s = state.status, p = state.pose;
+  if (s && s.lookahead && p) {
+    const [tx, ty] = s.lookahead, r = 6;
+    ctx.strokeStyle = TARGET_COLOUR; ctx.lineWidth = 1; ctx.setLineDash([2, 3]);
+    ctx.beginPath(); ctx.moveTo(X(p.x), Y(p.y)); ctx.lineTo(X(tx), Y(ty)); ctx.stroke(); ctx.setLineDash([]);
+    ctx.lineWidth = 2; ctx.beginPath();
+    ctx.moveTo(X(tx) - r, Y(ty)); ctx.lineTo(X(tx) + r, Y(ty)); ctx.moveTo(X(tx), Y(ty) - r); ctx.lineTo(X(tx), Y(ty) + r);
+    ctx.stroke();
+  }
+  const path = predictedPath();
+  if (!path) return;
+  ctx.strokeStyle = PREDICT_COLOUR; ctx.lineWidth = 2; ctx.setLineDash([6, 4]); ctx.beginPath();
+  path.forEach(([x, y], i) => i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)));
+  ctx.stroke(); ctx.setLineDash([]);
+  const [ex, ey] = path[path.length - 1], radius = Math.max(6, 0.35 * scale);
+  ctx.fillStyle = 'rgba(124, 77, 255, 0.18)'; ctx.beginPath(); ctx.arc(X(ex), Y(ey), radius, 0, 2 * Math.PI); ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = PREDICT_COLOUR; ctx.font = FONT; ctx.textAlign = 'left'; ctx.textBaseline = 'bottom';
+  ctx.fillText(`in ${PREDICT_S} s`, X(ex) + radius + 3, Y(ey) - 2);
+}
+
+// Saved predicted path, its own line: each point is where the rover was predicted, PREDICT_S s earlier, to be.
+// A null (rover standing still, nothing predicted) breaks the line.
+const TRAIL_COLOUR = 'rgba(124, 77, 255, 0.75)';
+function drawPredictedTrail(X, Y) {
+  if (!pathLog.data) return;
+  ctx.strokeStyle = TRAIL_COLOUR; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.beginPath();
+  let pen = false;
+  for (const point of pathLog.data.predicted) {
+    if (!point) { pen = false; continue; }
+    pen ? ctx.lineTo(X(point[0]), Y(point[1])) : ctx.moveTo(X(point[0]), Y(point[1]));
+    pen = true;
+  }
+  ctx.stroke();
 }
 
 function drawRover(X, Y, scale) {
@@ -573,8 +702,21 @@ function drawTiltPlot() {
     { values: pitch, colour: PLOT_COLOURS.orange, dots: false, label: 'pitch (+nose down)' },
   ], [-reach, reach], { values: samples.map(s => s.t - start), label: 'time (s)', span: 10 });
 }
+function drawPredictionPlot() {
+  const plot = document.getElementById('predictionPlot'), d = pathLog.data;
+  const title = `Predicted vs real (${PREDICT_S} s ahead)`;
+  if (!logLive()) { drawNote(plot, title, 'No path log: is path_logger running?'); return; }
+  if (!d.errors.length) { drawNote(plot, title, 'Waiting for the rover to move'); return; }
+  const start = d.errors[0][0], errors = d.errors.map(e => e[1]);
+  const top = Math.max(0.5, ...errors) * 1.15;
+  drawPlot(plot, `Prediction error · now ${metres(d.error_now)}`, 'error (m)', [
+    { values: errors, colour: PREDICT_COLOUR, dots: false, label: 'predicted vs real' },
+    { values: errors.map(() => d.error_mean), colour: PLOT_COLOURS.grey, dots: false, label: `run mean ${metres(d.error_mean)}` },
+  ], [0, top], { values: d.errors.map(e => e[0] - start), label: 'time (s)', span: 10 });
+}
 function drawPlots() {
   drawHeadingPlot();
+  drawPredictionPlot();
   drawImuPlot();
   drawTiltPlot();
   // The cart plots only take room when the Tx and Rx carts are in tow
@@ -654,9 +796,18 @@ function draw() {
   ctx.fillStyle = 'rgba(24, 128, 56, 0.6)';
   for (const [x, y] of state.scan) ctx.fillRect(X(x) - 1, Y(y) - 1, 2, 2);
 
-  if (state.route.length) {
+  drawPredictedTrail(X, Y);
+  // Real path: as the path logger saved it, or the navigator's driven route when no log is running
+  const real = logLive() && pathLog.data.real.length ? pathLog.data.real : state.route;
+  if (real.length) {
     ctx.strokeStyle = '#1e63d6'; ctx.lineWidth = 2.5; ctx.lineJoin = 'round'; ctx.beginPath();
-    state.route.forEach(([x, y], i) => i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y)));
+    // A null in the logged path is a position jump (EKF reset, GPS jump): the line breaks there
+    let pen = false;
+    for (const point of real) {
+      if (!point) { pen = false; continue; }
+      pen ? ctx.lineTo(X(point[0]), Y(point[1])) : ctx.moveTo(X(point[0]), Y(point[1]));
+      pen = true;
+    }
     if (state.pose) ctx.lineTo(X(state.pose.x), Y(state.pose.y));
     ctx.stroke();
   }
@@ -667,7 +818,7 @@ function draw() {
       ctx.stroke();
     });
   }
-  if (state.pose) { drawTrain(X, Y, scale); drawRover(X, Y, scale); }
+  if (state.pose) { drawPrediction(X, Y, scale); drawTrain(X, Y, scale); drawRover(X, Y, scale); }
   ctx.restore();
 
   ctx.strokeStyle = '#cfd4da'; ctx.lineWidth = 1; ctx.strokeRect(left, top, spanX, spanY);
@@ -681,8 +832,10 @@ function draw() {
   ctx.fillText('East (m)', left + spanX / 2, h - 8);
   ctx.save(); ctx.translate(14, top + spanY / 2); ctx.rotate(-Math.PI / 2); ctx.fillText('North (m)', 0, 0); ctx.restore();
 
-  const legend = [['#9db4d0', 'survey line'], ['#1e63d6', 'Rover'], [TRACK_COLOURS[0], 'Tx'], [TRACK_COLOURS[1], 'Rx']];
-  const lw = 104, lh = 16 * legend.length + 10, lx = left + spanX - lw - 10, ly = top + 10;
+  const legend = [['#9db4d0', 'survey line'], ['#1e63d6', 'Rover path (real)'], [PREDICT_COLOUR, `in ${PREDICT_S} s (predicted)`],
+                  [TRAIL_COLOUR, 'predicted path (saved)'],
+                  [TARGET_COLOUR, 'steering target'], [TRACK_COLOURS[0], 'Tx'], [TRACK_COLOURS[1], 'Rx']];
+  const lw = 172, lh = 16 * legend.length + 10, lx = left + spanX - lw - 10, ly = top + 10;
   ctx.fillStyle = 'rgba(255,255,255,0.92)'; ctx.fillRect(lx, ly, lw, lh);
   ctx.strokeStyle = '#e3e6ea'; ctx.strokeRect(lx, ly, lw, lh);
   ctx.textAlign = 'left'; ctx.textBaseline = 'middle';

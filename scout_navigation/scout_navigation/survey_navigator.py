@@ -233,6 +233,8 @@ class SurveyNavigator(Node):
             'towed_length': self.settings['towed_length'],
             'lidar_yaw': self.settings['lidar_yaw'],
             'goal': self.goal(),
+            # For the dashboard's predicted position (where the rover will be in a few seconds)
+            'lookahead': self.steering_target(), 'measured_speed': float(self.measured_speed),
             'line': self.current_line(),
             'waiting_at_line_start': self.mode == 'idle' and self.waited_line == self.current_line() > 1,
             'lines': len(self.line_starts()),
@@ -287,6 +289,13 @@ class SurveyNavigator(Node):
             self.settings['grid_width'], self.settings['grid_length'], self.settings['line_spacing'],
             bearing, origin, self.settings['turn_radius'], self.settings['headland'],
             self.settings['turn_segment_length'])
+
+    def steering_target(self):
+        """The pure-pursuit lookahead point while driving a step, for the dashboard; None otherwise."""
+        if self.state not in ('SURVEYING', 'HEADLAND') or self.step_index >= len(self.mission) \
+                or self.mission[self.step_index][0] == 'turn':
+            return None
+        return [round(float(value), 2) for value in self.lookahead_point()]
 
     def goal(self):
         """End point of the current survey line step, for the dashboard; None on a turn."""

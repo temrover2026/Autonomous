@@ -4,6 +4,7 @@
 #                  [rtk:=vicpos (current, default) | rtk:=gs18 (GS18 base) [gs18_link:=wlan|radio|tcp]]
 #   ./run.sh sim   [site:=south_lawn.yaml] [gz_args:='-r -s -v 2'] ...
 #   ./run.sh stop  stops a running field or sim launch and every node it started
+# EM Loupe over Ethernet: once, sudo ./loupe_setup.sh; then field opens its dashboard on port 8090 (loupe:=false: off)
 # A bare site or payload file name is looked up in the package's config folder.
 set -e
 source /opt/ros/humble/setup.bash
@@ -16,7 +17,8 @@ shift || true
 # What the launches start, matched on the installed programs so an editor or shell that merely
 # mentions a node name is left alone; a node that outlives its launch keeps the IMU, LiDAR or GNSS port busy
 PROGRAMS='/lib/[^ ]+/(survey_navigator|scout_can_bridge|imu_raw_live|imu_cal_live|heading_live|print_headings'
-PROGRAMS+='|imu_driver|sllidar_node|nmea_tcpclient_driver|rosbridge_websocket|web_video_server|usb_cam_node_exe)( |$)'
+PROGRAMS+='|imu_driver|sllidar_node|nmea_tcpclient_driver|rosbridge_websocket|web_video_server|usb_cam_node_exe'
+PROGRAMS+='|path_logger|loupe_link)( |$)'
 PROGRAMS+='|http\.server 8000 --directory [^ ]*/scout_navigation/web|ros2 bag record -o |rtk_gps_bridge\.py'
 PROGRAMS+='|scout_navigation\.ntrip_proxy|scout_navigation\.rtk_gps_bridge|/ros2 launch scout_navigation '
 running() {

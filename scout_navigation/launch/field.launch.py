@@ -115,6 +115,12 @@ def generate_launch_description():
         DeclareLaunchArgument('rtcm_host', default_value=''),
         DeclareLaunchArgument('rtcm_port', default_value='5000'),
         DeclareLaunchArgument('lidar_port', default_value='/dev/ttyUSB0'),
+        DeclareLaunchArgument('path_log', default_value='true',
+                              description='Save the real-time and projected path (~/temrover_path_logs)'),
+        DeclareLaunchArgument('path_log_dir', default_value=os.path.expanduser('~/temrover_path_logs')),
+        DeclareLaunchArgument('loupe', default_value='true',
+                              description="Forward the EM Loupe's web dashboard to port loupe_port (loupe_setup.sh)"),
+        DeclareLaunchArgument('loupe_port', default_value='8090'),
 
         include(os.path.join(LAUNCH, 'hardware.launch.py'),
                 {'site': LaunchConfiguration('site'), 'payload': LaunchConfiguration('payload'),
@@ -124,6 +130,15 @@ def generate_launch_description():
         ExecuteProcess(cmd=['ros2', 'bag', 'record', '-o', LaunchConfiguration('bag_dir')] + RECORDED_TOPICS,
                        name='bag_record', output='screen', condition=IfCondition(LaunchConfiguration('record'))),
         include(os.path.join(LAUNCH, 'dashboard.launch.py'), {'usb_camera': LaunchConfiguration('camera')}),
+        # Real-time path and the dashboard's 3 s projection, saved as CSV with a summary and plot on exit
+        Node(package='scout_navigation', executable='path_logger', name='path_logger', output='screen',
+             parameters=[{'log_dir': LaunchConfiguration('path_log_dir'), 'horizon': 3.0}],
+             condition=IfCondition(LaunchConfiguration('path_log'))),
+        # EM Loupe on the Ethernet: its own dashboard at http://<lattepanda>:loupe_port/ (and its websocket
+        # port 50800 under the same number), status for the Loupe pill
+        Node(package='scout_navigation', executable='loupe_link', name='loupe_link', output='screen',
+             parameters=[{'listen_port': LaunchConfiguration('loupe_port')}],
+             condition=IfCondition(LaunchConfiguration('loupe'))),
 
         # RTK corrections: rtk:=vicpos (current) or rtk:=gs18 (the team's GS18 base)
         OpaqueFunction(function=rtk_correction, condition=IfCondition(LaunchConfiguration('gnss'))),
