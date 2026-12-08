@@ -55,3 +55,16 @@ def test_gs18_radio_and_tcp_links():
 def test_mistakes_stop_the_launch_with_a_message(overrides):
     with pytest.raises(RuntimeError):
         commands(**overrides)
+
+
+def test_rtk_switch_runs_the_same_chain_inside_the_switch_node():
+    from launch_ros.actions import Node
+    from scout_navigation.rtk_chains import chain_commands
+    context = LaunchContext()
+    for name, value in {**DEFAULTS, 'rtk_switch': 'true', 'rtk': 'gs18'}.items():
+        context.launch_configurations[name] = value
+    actions = field_launch.rtk_correction(context)
+    assert len(actions) == 1 and isinstance(actions[0], Node)
+    # The switch builds its commands with the same function the launch uses without it
+    assert chain_commands('gs18', 'wlan', DEFAULTS.__getitem__) == [('rtk_bridge', commands(rtk='gs18')[0])]
+    assert [c for _, c in chain_commands('vicpos', 'wlan', DEFAULTS.__getitem__)] == commands()

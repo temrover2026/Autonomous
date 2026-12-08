@@ -2,6 +2,7 @@
 # One command per experiment.
 #   ./run.sh field [site:=field_today.yaml] [imu:=false] [imu_plot:=true] [record:=false] [lidar_port:=/dev/ttyUSB1] ...
 #                  [rtk:=vicpos (current, default) | rtk:=gs18 (GS18 base) [gs18_link:=wlan|radio|tcp]]
+#                  the dashboard's RTK base buttons switch between them while running (rtk_switch:=false: off)
 #   ./run.sh sim   [site:=south_lawn.yaml] [gz_args:='-r -s -v 2'] ...
 #   ./run.sh stop  stops a running field or sim launch and every node it started
 # EM Loupe over Ethernet: once, sudo ./loupe_setup.sh; then field opens its dashboard on port 8090 (loupe:=false: off)
@@ -18,7 +19,7 @@ shift || true
 # mentions a node name is left alone; a node that outlives its launch keeps the IMU, LiDAR or GNSS port busy
 PROGRAMS='/lib/[^ ]+/(survey_navigator|scout_can_bridge|imu_raw_live|imu_cal_live|heading_live|print_headings'
 PROGRAMS+='|imu_driver|sllidar_node|nmea_tcpclient_driver|rosbridge_websocket|web_video_server|usb_cam_node_exe'
-PROGRAMS+='|path_logger|loupe_link)( |$)'
+PROGRAMS+='|path_logger|loupe_link|rtk_switch)( |$)'
 PROGRAMS+='|http\.server 8000 --directory [^ ]*/scout_navigation/web|ros2 bag record -o |rtk_gps_bridge\.py'
 PROGRAMS+='|scout_navigation\.ntrip_proxy|scout_navigation\.rtk_gps_bridge|/ros2 launch scout_navigation '
 running() {

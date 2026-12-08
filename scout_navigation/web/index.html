@@ -6,6 +6,7 @@
      The map also shows where the rover will be in PREDICT_S seconds (from survey_status measured_speed and
      yaw_rate) and the pure-pursuit point it steers to (survey_status lookahead).
      path_log (path_logger): the saved real path, saved predicted positions and the prediction error.
+     rtk/status (rtk_switch): the RTK base station buttons, which publish rtk/select (vicpos | gs18).
      loupe/status (loupe_link): the Loupe pill, which links to the Loupe's own dashboard on port 8090.
      Writes: survey_mode (Start / Pause), emergency_stop, reset_heading (Reset orientation) and
      path_log/save (Save summary and plot now). -->
@@ -43,7 +44,7 @@
   .plots canvas { min-width: 0; min-height: 0; }
   #map .k { position: absolute; top: 12px; left: 16px; }
   canvas { display: block; width: 100%; height: 100%; }
-  aside { display: flex; flex-direction: column; gap: 14px; min-height: 0; }
+  aside { display: flex; flex-direction: column; gap: 14px; min-height: 0; overflow-y: auto; }
   #camera img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; border-radius: 12px; background: #111; }
   .status { padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 16px; }
   .state { display: flex; align-items: center; gap: 9px; font-size: 15px; font-weight: 600; }
@@ -69,6 +70,20 @@
   .log .meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   #saveLog { background: #e8ebef; color: var(--text); font-weight: 500; padding: 8px; margin-top: 5px; }
   #saveLog:disabled { opacity: .45; cursor: not-allowed; }
+  .base { border-top: 1px solid var(--border); padding-top: 12px; display: flex; flex-direction: column; gap: 6px; }
+  .base .head { display: flex; align-items: center; gap: 8px; }
+  .base .head i { width: 8px; height: 8px; border-radius: 50%; background: #c9ccd1; flex: none; }
+  .base .run { font-size: 13px; font-weight: 600; margin-left: auto; }
+  .base .meta { font-size: 12px; color: var(--muted); }
+  .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .seg button { background: #e8ebef; color: var(--text); font-weight: 500; padding: 9px; }
+  .seg button.active { background: var(--blue); color: #fff; font-weight: 600; }
+  .seg button:disabled { opacity: .45; cursor: not-allowed; }
+  .seg button.active:disabled { opacity: .8; }
+  .plots { position: relative; padding-top: 32px; }
+  #imuTab { position: absolute; top: 6px; right: 12px; z-index: 1; font-size: 12px; font-weight: 500; padding: 4px 11px;
+    border-radius: 999px; border: 1px solid var(--border); background: var(--card); color: var(--muted); }
+  #imuTab.open { color: var(--text); border-color: var(--blue); }
   @media (max-width: 900px) {
     main { grid-template-columns: 1fr; grid-template-rows: auto auto; }
     .left { grid-template-rows: 60vh 240px; }
@@ -93,6 +108,7 @@
       <canvas id="mapCanvas"></canvas>
     </div>
     <div class="card plots">
+      <button id="imuTab" title="Show or hide the IMU Kalman heading from magnetic north">▸ IMU · magnetic north</button>
       <canvas id="separationPlot"></canvas>
       <canvas id="offsetPlot"></canvas>
       <canvas id="headingPlot"></canvas>
@@ -110,7 +126,7 @@
         <div><div class="k">Speed</div><div class="v" id="speed">—<span>m/s</span></div></div>
         <div><div class="k">Cross-track</div><div class="v" id="cross">—<span>m</span></div></div>
         <div><div class="k" id="headingLabel">EKF heading</div><div class="v" id="heading">—<span>°</span></div></div>
-        <div><div class="k">IMU Kalman · from magnetic N</div><div class="v" id="imuHeading">—<span>°</span></div></div>
+        <div id="imuHeadingTile"><div class="k">IMU Kalman · from magnetic N</div><div class="v" id="imuHeading">—<span>°</span></div></div>
         <div><div class="k">Yaw rate</div><div class="v" id="yawRate">—<span>°/s</span></div></div>
         <div><div class="k" title="Rotation about x: + when the +y side goes up">IMU roll</div><div class="v" id="imuRoll">—<span>°</span></div></div>
         <div><div class="k" title="Rotation about y: + when the nose dips">IMU pitch</div><div class="v" id="imuPitch">—<span>°</span></div></div>
@@ -119,6 +135,14 @@
         <button id="start">Start survey</button>
         <button id="stop">Emergency stop</button>
         <button id="resetHeading" title="The EKF heading starts again from 0° here; the IMU is not reset">Reset EKF orientation</button>
+      </div>
+      <div class="base">
+        <div class="head"><i id="baseDot"></i><span class="k">RTK base station</span><span class="run" id="baseState">switch not running</span></div>
+        <div class="seg">
+          <button id="baseVicpos" disabled>UniMelb (VicPOS)</button>
+          <button id="baseGs18" disabled>GS18</button>
+        </div>
+        <div class="meta" id="baseMeta">Available while the rover software runs (./run.sh field)</div>
       </div>
       <div class="log">
         <div class="head" id="logHead"><i></i><span class="k">Path log</span><span class="run" id="logRun">not running</span></div>
@@ -267,6 +291,56 @@ function renderConnections() {
 }
 setInterval(renderConnections, 1000);
 renderConnections();
+// RTK base station (rtk_switch): UniMelb (VicPos) over the internet or the GS18 over its own Wi-Fi
+const rtkSelect = topic('/rtk/select', 'std_msgs/String');
+const CABLE_HOSTS = ['10.100.239.126', 'localhost', '127.0.0.1'];
+const BASE_NAMES = { vicpos: 'UniMelb (VicPOS)', gs18: 'GS18' };
+topic('/rtk/status', 'std_msgs/String').subscribe(m => { seen.rtkSwitch = Date.now(); seen.rtkStatus = JSON.parse(m.data); renderBase(); });
+function renderBase() {
+  const r = seen.rtkStatus, live = !!r && Date.now() - (seen.rtkSwitch || 0) < STALE_MS;
+  const busy = live && !['running', 'error'].includes(r.stage);
+  const surveying = !!(state.status && state.status.mode === 'autonomous');
+  for (const [id, source] of [['baseVicpos', 'vicpos'], ['baseGs18', 'gs18']]) {
+    const button = document.getElementById(id);
+    button.classList.toggle('active', live && (busy ? r.target : r.source) === source);
+    button.disabled = !live || busy || surveying;
+  }
+  const dot = document.getElementById('baseDot'), text = document.getElementById('baseState'), meta = document.getElementById('baseMeta');
+  if (!live) {
+    dot.style.background = '#c9ccd1'; text.textContent = 'switch not running';
+    meta.textContent = 'Available while the rover software runs (./run.sh field)';
+    return;
+  }
+  const name = BASE_NAMES[busy ? r.target : r.source] || BASE_NAMES[r.target] || '—';
+  if (r.stage === 'error') {
+    dot.style.background = 'var(--red)'; text.textContent = 'error';
+    meta.textContent = r.message;
+  } else if (busy) {
+    dot.style.background = 'var(--amber)'; text.textContent = `switching to ${name}`;
+    meta.textContent = r.message || r.stage;
+  } else {
+    dot.style.background = 'var(--green)'; text.textContent = `${name} · running`;
+    meta.textContent = `Wi-Fi: ${r.wifi || 'none'} · caster ${r.caster_ok ? 'answering' : 'not answering yet'}`
+      + (r.message ? ` · ${r.message}` : '') + (surveying ? ' · pause the survey to switch' : '');
+  }
+}
+setInterval(renderBase, 1000);
+function selectBase(source) {
+  const r = seen.rtkStatus;
+  if (!r || r.source === source) return;
+  let text = `Switch the RTK base to ${BASE_NAMES[source]}?\n\nRTK drops for a minute or two while the receiver picks up the new corrections.`;
+  if (source === 'gs18' && r.switch_wifi && !CABLE_HOSTS.includes(host)) {
+    text += `\n\nThe LattePanda's Wi-Fi moves to the GS18 network: the internet and Tailscale stop, so this page (${host}) `
+      + 'will stop updating. Reopen it over the Ethernet cable: http://10.100.239.126:8000';
+  } else if (source === 'gs18' && r.switch_wifi) {
+    text += '\n\nThe LattePanda\'s Wi-Fi moves to the GS18 network (no internet there).';
+  } else if (source === 'vicpos' && r.switch_wifi) {
+    text += '\n\nThe LattePanda\'s Wi-Fi moves back to UniWireless (internet).';
+  }
+  if (confirm(text)) rtkSelect.publish({ data: source });
+}
+document.getElementById('baseVicpos').onclick = () => selectBase('vicpos');
+document.getElementById('baseGs18').onclick = () => selectBase('gs18');
 // Path log (path_logger node): the real path and the predicted positions it saves, and how far off they were
 const LOG_STALE_MS = 5000;
 const pathLog = { data: null, at: 0 };
@@ -718,10 +792,26 @@ function drawPredictionPlot() {
     { values: errors.map(() => d.error_mean), colour: PLOT_COLOURS.grey, dots: false, label: `run mean ${metres(d.error_mean)}` },
   ], [0, top], { values: d.errors.map(e => e[0] - start), label: 'time (s)', span: 10 });
 }
+// The IMU heading from magnetic north is a tab: hidden until opened, remembered per browser
+const imuTab = { open: false };
+try { imuTab.open = localStorage.getItem('imuTabOpen') === '1'; } catch (e) { /* storage blocked: closed */ }
+function showImuTab() {
+  const button = document.getElementById('imuTab');
+  button.textContent = `${imuTab.open ? '▾' : '▸'} IMU · magnetic north`;
+  button.classList.toggle('open', imuTab.open);
+  document.getElementById('imuPlot').style.display = imuTab.open ? '' : 'none';
+  document.getElementById('imuHeadingTile').style.display = imuTab.open ? '' : 'none';
+}
+document.getElementById('imuTab').onclick = () => {
+  imuTab.open = !imuTab.open;
+  try { localStorage.setItem('imuTabOpen', imuTab.open ? '1' : '0'); } catch (e) { /* not remembered */ }
+  showImuTab();
+};
+showImuTab();
 function drawPlots() {
   drawHeadingPlot();
   drawPredictionPlot();
-  drawImuPlot();
+  if (imuTab.open) drawImuPlot();
   drawTiltPlot();
   // The cart plots only take room when the Tx and Rx carts are in tow
   for (const id of ['separationPlot', 'offsetPlot']) document.getElementById(id).style.display = towing() ? '' : 'none';

@@ -11,6 +11,7 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
+from scout_navigation.rtk_chains import chain_commands
 
 PACKAGE_SHARE = get_package_share_directory('scout_navigation')
 # Recorded for EKF and control design: IMU at every stage, GNSS, odometry, commands, estimate and status
@@ -31,51 +32,29 @@ def include(path, arguments):
 
 
 def rtk_correction(context):
-    """The RTK correction chain picked with rtk:=
+    """The RTK correction chain picked with rtk:= (commands in scout_navigation.rtk_chains)
 
-    vicpos (default, the current system): VicPos network RTK over the internet, through the team's
-        bridge (~/ros2_ws/rtk_gps_bridge.py, its own VicPos account) and the NTRIP 1.0 proxy.
+    vicpos (default, the current system): VicPos network RTK (the UniMelb base) over the internet, through the
+        team's bridge (~/ros2_ws/rtk_gps_bridge.py, its own VicPos account) and the NTRIP 1.0 proxy.
     gs18 (the new system): the team's Leica GS18 I base, through scout_navigation.rtk_gps_bridge.
         gs18_link:=wlan  (default) the GS18's built-in NTRIP caster over its WLAN (NTRIP v1, mount TR);
                          the rover's Wi-Fi must be on the GS18 network (192.168.251.1, GS18 at .2)
         gs18_link:=radio UHF radio modem on radio_port receiving the GS18's internal radio
         gs18_link:=tcp   raw RTCM over TCP from rtcm_host:rtcm_port
         The caster login comes from rtk_env (RTK_USER / RTK_PASSWORD), never from this repository.
+    rtk_switch:=true (default) runs the chain inside the rtk_switch node, so the dashboard can swap between
+        the UniMelb and the GS18 base while running (it moves the Wi-Fi too); rtk:= is then the base it starts on.
     Both serve the receiver's NMEA on nmea_port for the gnss driver, so nothing after this changes.
     """
     value = lambda name: LaunchConfiguration(name).perform(context)  # noqa: E731
     system, link = value('rtk'), value('gs18_link')
-    if system == 'vicpos':
-        return [
-            # The bridge's NTRIP 2.0 request gets chunked replies it writes to the receiver unframed;
-            # through this proxy the caster answers NTRIP 1.0 with plain RTCM
-            ExecuteProcess(cmd=['python3', '-m', 'scout_navigation.ntrip_proxy',
-                                '--listen-port', value('ntrip_proxy_port')],
-                           name='ntrip_proxy', output='screen'),
-            ExecuteProcess(cmd=['python3', value('rtk_bridge'),
-                                '--tcp-port', value('nmea_port'),
-                                '--mount', value('ntrip_mount'),
-                                '--ntrip-host', '127.0.0.1', '--ntrip-port', value('ntrip_proxy_port')],
-                           name='rtk_bridge', output='screen'),
-        ]
-    if system != 'gs18':
-        raise RuntimeError(f'rtk:={system} is not known: use rtk:=vicpos (current) or rtk:=gs18 (GS18 base)')
-    command = ['python3', '-m', 'scout_navigation.rtk_gps_bridge', '--tcp-port', value('nmea_port')]
-    if link == 'wlan':
-        command += ['--env-file', value('rtk_env'), '--ntrip-v1', '--ntrip-host', value('gs18_host'),
-                    '--ntrip-port', value('gs18_port'), '--mount', value('gs18_mount')]
-    elif link == 'radio':
-        if not value('radio_port'):
-            raise RuntimeError('gs18_link:=radio needs radio_port:=/dev/serial/by-id/<radio>')
-        command += ['--source', 'serial', '--radio-port', value('radio_port'),
-                    '--radio-baud', value('radio_baud')]
-    elif link == 'tcp':
-        if not value('rtcm_host'):
-            raise RuntimeError('gs18_link:=tcp needs rtcm_host:=<GS18 IP>')
-        command += ['--source', 'tcp', '--rtcm-host', value('rtcm_host'), '--rtcm-port', value('rtcm_port')]
-    else:
-        raise RuntimeError(f'gs18_link:={link} is not known: use wlan, radio or tcp')
-    return [ExecuteProcess(cmd=command, name='rtk_bridge', output='screen')]
+    chain = chain_commands(system, link, value)           # checks the choice, also when switching
+    if context.launch_configurations.get('rtk_switch', 'false') == 'true':
+        names = ['gs18_link', 'nmea_port', 'rtk_bridge', 'ntrip_mount', 'ntrip_proxy_port', 'gs18_host',
+                 'gs18_port', 'gs18_mount', 'rtk_env', 'radio_port', 'radio_baud', 'rtcm_host', 'rtcm_port']
+        return [Node(package='scout_navigation', executable='rtk_switch', name='rtk_switch', output='screen',
+                     parameters=[{'source': system, **{name: value(name) for name in names}}])]
+    return [ExecuteProcess(cmd=command, name=name, output='screen') for name, command in chain]
 
 
 def generate_launch_description():
@@ -104,6 +83,8 @@ def generate_launch_description():
         DeclareLaunchArgument('ntrip_proxy_port', default_value='2101'),
         # Which RTK corrections (see rtk_correction): vicpos = current VicPos system, gs18 = the team's GS18 base
         DeclareLaunchArgument('rtk', default_value='vicpos', description='vicpos (current) or gs18 (GS18 base)'),
+        DeclareLaunchArgument('rtk_switch', default_value='true',
+                              description='Run the RTK chain in rtk_switch so the dashboard can change the base'),
         DeclareLaunchArgument('gs18_link', default_value='wlan', description='rtk:=gs18 only: wlan, radio or tcp'),
         DeclareLaunchArgument('gs18_host', default_value='192.168.251.2'),
         DeclareLaunchArgument('gs18_port', default_value='2101'),

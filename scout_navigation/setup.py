@@ -41,6 +41,7 @@ setup(
             'imu_driver = scout_navigation.imu_driver:main',
             'path_logger = scout_navigation.path_logger:main',
             'loupe_link = scout_navigation.loupe_link:main',
+            'rtk_switch = scout_navigation.rtk_switch:main',
         ],
     },
 )
