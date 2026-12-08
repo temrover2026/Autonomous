@@ -131,12 +131,8 @@
       <div class="grid">
         <div><div class="k">Line</div><div class="v" id="line">—</div></div>
         <div><div class="k">Speed</div><div class="v" id="speed">—<span>m/s</span></div></div>
-        <div><div class="k">Cross-track</div><div class="v" id="cross">—<span>m</span></div></div>
         <div><div class="k" id="headingLabel">EKF heading</div><div class="v" id="heading">—<span>°</span></div></div>
         <div id="imuHeadingTile"><div class="k">IMU Kalman · from magnetic N</div><div class="v" id="imuHeading">—<span>°</span></div></div>
-        <div><div class="k">Yaw rate</div><div class="v" id="yawRate">—<span>°/s</span></div></div>
-        <div><div class="k" title="Rotation about x: + when the +y side goes up">IMU roll</div><div class="v" id="imuRoll">—<span>°</span></div></div>
-        <div><div class="k" title="Rotation about y: + when the nose dips">IMU pitch</div><div class="v" id="imuPitch">—<span>°</span></div></div>
       </div>
       <div class="buttons">
         <button id="start">Start survey</button>
@@ -412,8 +408,6 @@ function renderStatus() {
   const put = (id, text) => { document.getElementById(id).firstChild.textContent = text; };
   put('line', `${s.line} / ${s.lines}`);
   put('speed', s.speed.toFixed(2));
-  const signed = (value, digits) => (value < 0 ? '−' : '+') + Math.abs(value).toFixed(digits);
-  put('cross', signed(s.cross_track, 2));
   put('heading', (((s.heading % 360) + 360) % 360).toFixed(0));
   // Until the first GNSS fix the EKF only adds up turning since start-up; from the fix it is on the map
   document.getElementById('headingLabel').textContent = s.fix ? 'EKF heading · from east' : 'EKF heading · from start';
@@ -734,7 +728,6 @@ setInterval(() => {
   imu.samples.push({ t, kalman: l.kalman, gyro: l.gyro === undefined ? null : l.gyro + imu.gyroOffset, mag: l.mag ?? null });
   while (imu.samples[0].t < t - IMU_WINDOW) imu.samples.shift();
   document.getElementById('imuHeading').firstChild.textContent = wrap360(l.kalman).toFixed(0);
-  if (l.rate !== undefined) document.getElementById('yawRate').firstChild.textContent = (l.rate < 0 ? '−' : '+') + Math.abs(l.rate).toFixed(1);
 }, 100);
 // One series wrapped to 0-360, with the pen lifted where it wraps round
 function wrapped(key) {
@@ -757,10 +750,7 @@ function drawImuPlot() {
 }
 function drawTiltPlot() {
   const plot = document.getElementById('tiltPlot'), samples = tilt.samples;
-  const fresh = samples.length && Date.now() / 1000 - samples[samples.length - 1].t < 1;
   const signed = v => (v < 0 ? '−' : '+') + Math.abs(v).toFixed(1);
-  document.getElementById('imuRoll').firstChild.textContent = fresh ? signed(samples[samples.length - 1].roll) : '—';
-  document.getElementById('imuPitch').firstChild.textContent = fresh ? signed(samples[samples.length - 1].pitch) : '—';
   if (!samples.length) { drawNote(plot, 'IMU tilt', 'No IMU data: is imu_processing running?'); return; }
   const start = samples[0].t, last = samples[samples.length - 1];
   const roll = samples.map(s => s.roll), pitch = samples.map(s => s.pitch);
