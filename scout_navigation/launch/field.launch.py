@@ -4,7 +4,8 @@ import time
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, TimerAction
+from launch.actions import (DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, OpaqueFunction,
+                            TimerAction)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
@@ -27,6 +28,54 @@ def include(path, arguments):
     """Includes another launch file with the given arguments."""
     return IncludeLaunchDescription(PythonLaunchDescriptionSource(path),
                                     launch_arguments=arguments.items())
+
+
+def rtk_correction(context):
+    """The RTK correction chain picked with rtk:=
+
+    vicpos (default, the current system): VicPos network RTK over the internet, through the team's
+        bridge (~/ros2_ws/rtk_gps_bridge.py, its own VicPos account) and the NTRIP 1.0 proxy.
+    gs18 (the new system): the team's Leica GS18 I base, through scout_navigation.rtk_gps_bridge.
+        gs18_link:=wlan  (default) the GS18's built-in NTRIP caster over its WLAN (NTRIP v1, mount TR);
+                         the rover's Wi-Fi must be on the GS18 network (192.168.251.1, GS18 at .2)
+        gs18_link:=radio UHF radio modem on radio_port receiving the GS18's internal radio
+        gs18_link:=tcp   raw RTCM over TCP from rtcm_host:rtcm_port
+        The caster login comes from rtk_env (RTK_USER / RTK_PASSWORD), never from this repository.
+    Both serve the receiver's NMEA on nmea_port for the gnss driver, so nothing after this changes.
+    """
+    value = lambda name: LaunchConfiguration(name).perform(context)  # noqa: E731
+    system, link = value('rtk'), value('gs18_link')
+    if system == 'vicpos':
+        return [
+            # The bridge's NTRIP 2.0 request gets chunked replies it writes to the receiver unframed;
+            # through this proxy the caster answers NTRIP 1.0 with plain RTCM
+            ExecuteProcess(cmd=['python3', '-m', 'scout_navigation.ntrip_proxy',
+                                '--listen-port', value('ntrip_proxy_port')],
+                           name='ntrip_proxy', output='screen'),
+            ExecuteProcess(cmd=['python3', value('rtk_bridge'),
+                                '--tcp-port', value('nmea_port'),
+                                '--mount', value('ntrip_mount'),
+                                '--ntrip-host', '127.0.0.1', '--ntrip-port', value('ntrip_proxy_port')],
+                           name='rtk_bridge', output='screen'),
+        ]
+    if system != 'gs18':
+        raise RuntimeError(f'rtk:={system} is not known: use rtk:=vicpos (current) or rtk:=gs18 (GS18 base)')
+    command = ['python3', '-m', 'scout_navigation.rtk_gps_bridge', '--tcp-port', value('nmea_port')]
+    if link == 'wlan':
+        command += ['--env-file', value('rtk_env'), '--ntrip-v1', '--ntrip-host', value('gs18_host'),
+                    '--ntrip-port', value('gs18_port'), '--mount', value('gs18_mount')]
+    elif link == 'radio':
+        if not value('radio_port'):
+            raise RuntimeError('gs18_link:=radio needs radio_port:=/dev/serial/by-id/<radio>')
+        command += ['--source', 'serial', '--radio-port', value('radio_port'),
+                    '--radio-baud', value('radio_baud')]
+    elif link == 'tcp':
+        if not value('rtcm_host'):
+            raise RuntimeError('gs18_link:=tcp needs rtcm_host:=<GS18 IP>')
+        command += ['--source', 'tcp', '--rtcm-host', value('rtcm_host'), '--rtcm-port', value('rtcm_port')]
+    else:
+        raise RuntimeError(f'gs18_link:={link} is not known: use wlan, radio or tcp')
+    return [ExecuteProcess(cmd=command, name='rtk_bridge', output='screen')]
 
 
 def generate_launch_description():
@@ -53,6 +102,18 @@ def generate_launch_description():
         # GDA2020-RTCM3 has GPS and GLONASS only, which left the receiver stuck in RTK float
         DeclareLaunchArgument('ntrip_mount', default_value='RTXNet-RTCM32'),
         DeclareLaunchArgument('ntrip_proxy_port', default_value='2101'),
+        # Which RTK corrections (see rtk_correction): vicpos = current VicPos system, gs18 = the team's GS18 base
+        DeclareLaunchArgument('rtk', default_value='vicpos', description='vicpos (current) or gs18 (GS18 base)'),
+        DeclareLaunchArgument('gs18_link', default_value='wlan', description='rtk:=gs18 only: wlan, radio or tcp'),
+        DeclareLaunchArgument('gs18_host', default_value='192.168.251.2'),
+        DeclareLaunchArgument('gs18_port', default_value='2101'),
+        DeclareLaunchArgument('gs18_mount', default_value='TR'),
+        DeclareLaunchArgument('rtk_env', default_value=os.path.expanduser('~/.config/tem-rover/rtk-gs18.env'),
+                              description='RTK_USER / RTK_PASSWORD for the GS18 caster (chmod 600)'),
+        DeclareLaunchArgument('radio_port', default_value=''),
+        DeclareLaunchArgument('radio_baud', default_value='38400'),
+        DeclareLaunchArgument('rtcm_host', default_value=''),
+        DeclareLaunchArgument('rtcm_port', default_value='5000'),
         DeclareLaunchArgument('lidar_port', default_value='/dev/ttyUSB0'),
 
         include(os.path.join(LAUNCH, 'hardware.launch.py'),
@@ -64,16 +125,8 @@ def generate_launch_description():
                        name='bag_record', output='screen', condition=IfCondition(LaunchConfiguration('record'))),
         include(os.path.join(LAUNCH, 'dashboard.launch.py'), {'usb_camera': LaunchConfiguration('camera')}),
 
-        # The bridge's NTRIP 2.0 request gets chunked replies it writes to the receiver unframed;
-        # through this proxy the caster answers NTRIP 1.0 with plain RTCM
-        ExecuteProcess(cmd=['python3', '-m', 'scout_navigation.ntrip_proxy',
-                            '--listen-port', LaunchConfiguration('ntrip_proxy_port')],
-                       name='ntrip_proxy', output='screen', condition=IfCondition(LaunchConfiguration('gnss'))),
-        ExecuteProcess(cmd=['python3', LaunchConfiguration('rtk_bridge'),
-                            '--tcp-port', LaunchConfiguration('nmea_port'),
-                            '--mount', LaunchConfiguration('ntrip_mount'),
-                            '--ntrip-host', '127.0.0.1', '--ntrip-port', LaunchConfiguration('ntrip_proxy_port')],
-                       name='rtk_bridge', output='screen', condition=IfCondition(LaunchConfiguration('gnss'))),
+        # RTK corrections: rtk:=vicpos (current) or rtk:=gs18 (the team's GS18 base)
+        OpaqueFunction(function=rtk_correction, condition=IfCondition(LaunchConfiguration('gnss'))),
         # The bridge needs a moment to find the receiver and open its port before the driver connects
         TimerAction(period=5.0, condition=IfCondition(LaunchConfiguration('gnss')), actions=[
             Node(package='nmea_navsat_driver', executable='nmea_tcpclient_driver', name='gnss', output='screen',

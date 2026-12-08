@@ -24,6 +24,8 @@
     padding: 4px 11px; border: 1px solid var(--border); border-radius: 999px; background: var(--card); }
   .pill i { width: 8px; height: 8px; border-radius: 50%; background: #c9ccd1; }
   .pill.on i { background: var(--green); }
+  .pill.warn i { background: var(--amber); }
+  .pill.bad i { background: var(--red); }
   #clock { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; margin-left: 6px; }
   main { display: grid; grid-template-columns: 1fr 340px; gap: 14px; padding: 0 20px 20px; min-height: 0; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 1px 2px rgba(16, 24, 40, .04); min-height: 0; }
@@ -61,7 +63,10 @@
 <header>
   <h1>TEMRover Survey</h1>
   <span class="pill" id="link"><i></i>link</span>
-  <span class="pill" id="fix"><i></i>GNSS</span>
+  <span class="pill" id="gpsPill" title="GPS receiver: position fix on /gps/fix"><i></i><b>GPS</b></span>
+  <span class="pill" id="rtkPill" title="RTK corrections in use: fixed (cm), float (dm), none (standalone)"><i></i><b>RTK</b></span>
+  <span class="pill" id="imuPill" title="IMU data arriving (/imu/gyr_cal or /imu/data)"><i></i><b>IMU</b></span>
+  <span class="pill" id="roverPill" title="Scout chassis over CAN: wheel odometry on /odom"><i></i><b>Rover</b></span>
   <span id="clock"></span>
 </header>
 <main>
@@ -186,7 +191,36 @@ topic('/obstacle_points', 'sensor_msgs/PointCloud2', 200).subscribe(m => {
     state.obstacles.set(`${Math.round(x / OBSTACLE_CELL)},${Math.round(y / OBSTACLE_CELL)}`, [x, y, Date.now()]);
   }
 });
-topic('/gps/fix', 'sensor_msgs/NavSatFix', 1000).subscribe(m => setPill('fix', m.status.status >= 0));
+// Connection pills: GPS, RTK, IMU and rover. Each is grey when its data has not arrived for STALE_MS.
+const STALE_MS = 3000;
+const seen = { gps: 0, imu: 0, rover: 0, fix: null };
+const setStatusPill = (id, level, text) => {
+  const pill = document.getElementById(id);
+  pill.classList.remove('on', 'warn', 'bad');
+  if (level) pill.classList.add(level);
+  pill.querySelector('b').textContent = text;
+};
+topic('/gps/fix', 'sensor_msgs/NavSatFix', 500).subscribe(m => { seen.gps = Date.now(); seen.fix = m; });
+for (const name of ['/imu/gyr_cal', '/imu/data']) topic(name, 'sensor_msgs/Imu', 500).subscribe(() => { seen.imu = Date.now(); });
+topic('/odom', 'nav_msgs/Odometry', 500).subscribe(() => { seen.rover = Date.now(); });
+function renderConnections() {
+  const now = Date.now(), fresh = at => now - at < STALE_MS, fix = seen.fix;
+  if (!fresh(seen.gps)) {
+    setStatusPill('gpsPill', '', 'GPS · no data');
+    setStatusPill('rtkPill', '', 'RTK · no GPS');
+  } else {
+    const status = fix.status.status, sigma = Math.sqrt(Math.max(fix.position_covariance[0], 0));
+    setStatusPill('gpsPill', status >= 0 ? 'on' : 'warn', status >= 0 ? 'GPS' : 'GPS · no fix');
+    // nmea_navsat_driver: status 2 is RTK; its covariance tells fixed (about 0.02 m x HDOP) from float (4 m x HDOP)
+    if (status === 2 && sigma < 0.1) setStatusPill('rtkPill', 'on', 'RTK · fixed');
+    else if (status === 2) setStatusPill('rtkPill', 'warn', 'RTK · float');
+    else setStatusPill('rtkPill', 'bad', status >= 0 ? 'RTK · none' : 'RTK · no fix');
+  }
+  setStatusPill('imuPill', fresh(seen.imu) ? 'on' : '', fresh(seen.imu) ? 'IMU' : 'IMU · no data');
+  setStatusPill('roverPill', fresh(seen.rover) ? 'on' : '', fresh(seen.rover) ? 'Rover' : 'Rover · not connected');
+}
+setInterval(renderConnections, 1000);
+renderConnections();
 topic('/survey_status', 'std_msgs/String', 100).subscribe(m => { state.status = JSON.parse(m.data); renderStatus(); recordHeadings(); });
 // EKF, IMU Kalman and magnetometer headings (deg anticlockwise from east, map frame) over the last minute
 const HEADING_WINDOW = 60;

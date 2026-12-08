@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # One command per experiment.
 #   ./run.sh field [site:=field_today.yaml] [imu:=false] [imu_plot:=true] [record:=false] [lidar_port:=/dev/ttyUSB1] ...
+#                  [rtk:=vicpos (current, default) | rtk:=gs18 (GS18 base) [gs18_link:=wlan|radio|tcp]]
 #   ./run.sh sim   [site:=south_lawn.yaml] [gz_args:='-r -s -v 2'] ...
 #   ./run.sh stop  stops a running field or sim launch and every node it started
 # A bare site or payload file name is looked up in the package's config folder.
@@ -17,7 +18,7 @@ shift || true
 PROGRAMS='/lib/[^ ]+/(survey_navigator|scout_can_bridge|imu_raw_live|imu_cal_live|heading_live|print_headings'
 PROGRAMS+='|imu_driver|sllidar_node|nmea_tcpclient_driver|rosbridge_websocket|web_video_server|usb_cam_node_exe)( |$)'
 PROGRAMS+='|http\.server 8000 --directory [^ ]*/scout_navigation/web|ros2 bag record -o |rtk_gps_bridge\.py'
-PROGRAMS+='|scout_navigation\.ntrip_proxy|/ros2 launch scout_navigation '
+PROGRAMS+='|scout_navigation\.ntrip_proxy|scout_navigation\.rtk_gps_bridge|/ros2 launch scout_navigation '
 running() {
     # Never this script or the shell that started it
     pgrep -f -- "$PROGRAMS" | grep -vxE "$$|$PPID" || true
@@ -76,7 +77,7 @@ case "$mode" in
         exec ros2 launch scout_navigation sim.launch.py "${arguments[@]}"
         ;;
     *)
-        sed -n '2,6p' "$0"
+        sed -n '2,7p' "$0"
         exit 1
         ;;
 esac
