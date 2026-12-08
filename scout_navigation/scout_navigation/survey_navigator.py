@@ -64,6 +64,8 @@ PARAMETERS = [
     ('gnss_offset', -0.30), ('dead_reckoning', False), ('anchor_to_origin', False),
     # towed_length > 0 means the Tx and Rx carts are attached; start_mode: idle waits for Start on the dashboard
     ('towed_length', 0.0), ('start_mode', 'autonomous'), ('wait_at_line_start', False),
+    # wait_mid_turn: stop halfway round every turn between lines (instead of at the next line's start) until Start
+    ('wait_mid_turn', False),
     # turn_radius 0 = spot turns, > 0 = driven U-turns; headland = extra run past each line end (m)
     ('turn_radius', 0.0), ('headland', 0.0), ('turn_segment_length', 0.5),
     # Driven route for the dashboard: spacing between stored points (m) and publish period (s)
@@ -127,6 +129,8 @@ class SurveyNavigator(Node):
         self.step_index = 0
         # The line whose start the rover last stopped at for the operator
         self.waited_line = 1
+        # First step of the turn the rover last stopped halfway round (wait_mid_turn)
+        self.waited_turn = None
         self.commanded_speed = 0.0
         # Speed and yaw rate as measured by the chassis or the IMU
         self.measured_speed = 0.0
@@ -237,6 +241,8 @@ class SurveyNavigator(Node):
             'lookahead': self.steering_target(), 'measured_speed': float(self.measured_speed),
             'line': self.current_line(),
             'waiting_at_line_start': self.mode == 'idle' and self.waited_line == self.current_line() > 1,
+            'waiting_mid_turn': self.mode == 'idle' and self.waited_turn is not None
+            and self.waited_turn == self.turn_first_step(),
             'lines': len(self.line_starts()),
             'speed': self.commanded_speed, 'heading': float(np.degrees(self.estimator.heading)),
             'cross_track': float(cross_track), 'detour': float(self.detour_offset),
@@ -273,10 +279,34 @@ class SurveyNavigator(Node):
         Line 1 waits for Start before the rover moves at all; every later line waits at its start after the turn.
         """
         line = self.current_line()
-        if not self.settings['wait_at_line_start'] or self.state != 'SURVEYING' or line == self.waited_line:
+        # With wait_mid_turn the operator's stop is halfway round the turn instead
+        if self.settings['wait_mid_turn'] or not self.settings['wait_at_line_start'] or self.state != 'SURVEYING' \
+                or line == self.waited_line:
             return None
         start, end = self.grid_survey_lines()[line - 1]
         return -float(line_frame(self.estimator.position[None, :], start, end)[0][0])
+
+    def turn_first_step(self):
+        """First step of the turn (headland run) being driven, or None off a turn."""
+        if self.step_index >= len(self.mission) or self.mission[self.step_index][0] != 'headland':
+            return None
+        first = self.step_index
+        while first > 0 and self.mission[first - 1][0] == 'headland':
+            first -= 1
+        return first
+
+    def mid_turn_ahead(self):
+        """Distance to the middle of this turn while the operator still has to restart it there, else None.
+
+        A turn is the headland run between two survey lines (a driven U-turn, or the sideways leg between
+        two spot turns); its middle is half its length along the planned path.
+        """
+        first = self.turn_first_step()
+        if not self.settings['wait_mid_turn'] or self.state != 'HEADLAND' or first is None \
+                or first == self.waited_turn:
+            return None
+        half = 0.5 * self.steps_length(first, self.run_end())
+        return float(self.run_remaining()) - half
 
     def line_starts(self):
         """Index of the first step of every survey line; detours splice extra steps into a line."""
@@ -424,6 +454,7 @@ class SurveyNavigator(Node):
         """Clearing an emergency stop restarts the survey from line 1 on the same grid, in idle until Start."""
         self.step_index = 0
         self.waited_line = 1
+        self.waited_turn = None
         self.survey_line = None
         self.detour_offset = 0.0
         self.turn_target = None
@@ -697,6 +728,14 @@ class SurveyNavigator(Node):
             return
 
         remaining = self.run_remaining()
+        # Stop halfway round each turn until the operator presses Start (wait_mid_turn)
+        mid_turn = self.mid_turn_ahead()
+        if mid_turn is not None and mid_turn <= self.settings['arrival_tolerance']:
+            self.waited_turn = self.turn_first_step()
+            self.mode = 'idle'
+            self.halt()
+            self.get_logger().info(f'halfway round the turn to line {self.current_line() + 1}: waiting for Start')
+            return
         # Stop at the start of each new survey line until the operator presses Start
         line_start = self.line_start_ahead()
         if line_start is not None and line_start <= self.settings['arrival_tolerance']:
@@ -712,6 +751,8 @@ class SurveyNavigator(Node):
             to_stop = remaining + self.steps_length(self.run_end(), self.stop_ahead())
             if line_start is not None:
                 to_stop = min(to_stop, line_start)
+            if mid_turn is not None:
+                to_stop = min(to_stop, mid_turn)
             self.command_publisher.publish(self.drive_command(self.lookahead_point(), to_stop))
             return
 

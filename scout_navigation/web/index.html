@@ -336,12 +336,14 @@ const STATE_COLOUR = { SURVEYING: 'var(--green)', TURNING: 'var(--green)', HEADL
 function renderStatus() {
   const s = state.status;
   const label = s.emergency_stop ? 'Emergency stop'
+    : s.waiting_mid_turn ? `Paused mid-turn to line ${s.line + 1}`
     : s.waiting_at_line_start ? `Ready at line ${s.line}`
     : s.state.charAt(0) + s.state.slice(1).toLowerCase().replace(/_/g, ' ');
   document.getElementById('stateText').textContent = label;
   document.getElementById('stateDot').style.background = s.emergency_stop ? 'var(--red)'
-    : s.waiting_at_line_start ? 'var(--amber)' : STATE_COLOUR[s.state];
-  document.getElementById('modeText').textContent = s.waiting_at_line_start ? '· press Start when acquisition runs' : `· ${s.mode}`;
+    : (s.waiting_at_line_start || s.waiting_mid_turn) ? 'var(--amber)' : STATE_COLOUR[s.state];
+  document.getElementById('modeText').textContent = (s.waiting_at_line_start || s.waiting_mid_turn)
+    ? '· press Start to carry on' : `· ${s.mode}`;
   const put = (id, text) => { document.getElementById(id).firstChild.textContent = text; };
   put('line', `${s.line} / ${s.lines}`);
   put('speed', s.speed.toFixed(2));
@@ -351,7 +353,9 @@ function renderStatus() {
   // Until the first GNSS fix the EKF only adds up turning since start-up; from the fix it is on the map
   document.getElementById('headingLabel').textContent = s.fix ? 'EKF heading · from east' : 'EKF heading · from start';
   const start = document.getElementById('start');
-  start.textContent = s.mode === 'autonomous' ? 'Pause' : s.waiting_at_line_start ? `Start line ${s.line}` : 'Start survey';
+  start.textContent = s.mode === 'autonomous' ? 'Pause'
+    : s.waiting_mid_turn ? `Finish turn, start line ${s.line + 1}`
+    : s.waiting_at_line_start ? `Start line ${s.line}` : 'Start survey';
   start.classList.toggle('pause', s.mode === 'autonomous');
   // A heading jump while surveying would make the rover swerve; the navigator refuses it too
   document.getElementById('resetHeading').disabled = s.mode === 'autonomous';
