@@ -155,6 +155,9 @@ class SensorSwitch(Node):
 
 def main(args=None):
     rclpy.init(args=args)
+    # Ctrl+C and SIGTERM both stop the sensors / the chain; SIGINT is set explicitly because a program started
+    # in the background inherits it ignored
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     node = SensorSwitch()
     try:
