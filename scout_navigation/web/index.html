@@ -6,7 +6,9 @@
      The map also shows where the rover will be in PREDICT_S seconds (from survey_status measured_speed and
      yaw_rate) and the pure-pursuit point it steers to (survey_status lookahead).
      path_log (path_logger): the saved real path, saved predicted positions and the prediction error.
-     rtk/status (rtk_switch): the RTK base station buttons, which publish rtk/select (vicpos | gs18).
+     rtk/status (rtk_switch): the RTK base station buttons and GPS On / Off, which publish rtk/select (vicpos | gs18 | off).
+     sensors/status (sensor_switch): IMU and LiDAR On / Off, which publish sensors/select ("imu on", "lidar off", ...).
+     Test lines publish survey_plan (JSON: lines, length, spacing, side, headland).
      loupe/status (loupe_link): the Loupe pill, which links to the Loupe's own dashboard on port 8090.
      Writes: survey_mode (Start / Pause), emergency_stop, reset_heading (Reset orientation) and
      path_log/save (Save summary and plot now). -->
@@ -81,6 +83,16 @@
   .seg button:disabled { cursor: not-allowed; }
   .seg button:disabled:not(.active):not(.switching) { opacity: .5; }
   .seg.error { border-color: var(--red); }
+  .lines { border-top: 1px solid var(--border); padding-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+  #linesToggle { background: none; color: var(--text); padding: 0; text-align: left; font-size: 11px; font-weight: 500;
+    text-transform: uppercase; letter-spacing: .06em; }
+  .form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+  .form label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--muted); }
+  .form input, .form select { font: inherit; font-size: 14px; color: var(--text); padding: 6px 8px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--card); min-width: 0; }
+  #planApply { background: var(--blue); color: #fff; padding: 9px; }
+  #planApply:disabled { opacity: .45; cursor: not-allowed; }
+  .lines .meta { font-size: 12px; color: var(--muted); }
   .plots { position: relative; padding-top: 32px; }
   #imuTab { position: absolute; top: 6px; right: 12px; z-index: 1; font-size: 12px; font-weight: 500; padding: 4px 11px;
     border-radius: 999px; border: 1px solid var(--border); background: var(--card); color: var(--muted); }
@@ -95,7 +107,10 @@
 <header>
   <h1>TEMRover Survey</h1>
   <span class="pill" id="link"><i></i>link</span>
-  <span class="pill" id="gpsPill" title="GPS receiver: position fix on /gps/fix"><i></i><b>GPS</b></span>
+  <div class="rtkbox">
+    <span class="pill" id="gpsPill" title="GPS receiver: position fix on /gps/fix"><i></i><b>GPS</b></span>
+    <div class="seg" id="gpsSeg"><button id="gpsOn" disabled>On</button><button id="gpsOff" disabled>Off</button></div>
+  </div>
   <div class="rtkbox" id="rtkBox">
     <span class="pill" id="rtkPill" title="RTK corrections in use: fixed (cm), float (dm), none (standalone)"><i></i><b>RTK</b></span>
     <div class="seg" id="baseSeg" title="RTK base station: available while the rover software runs (./run.sh field)">
@@ -103,7 +118,14 @@
       <button id="baseGs18" disabled>GS18</button>
     </div>
   </div>
-  <span class="pill" id="imuPill" title="IMU data arriving (/imu/gyr_cal or /imu/data)"><i></i><b>IMU</b></span>
+  <div class="rtkbox">
+    <span class="pill" id="imuPill" title="IMU data arriving (/imu/gyr_cal or /imu/data)"><i></i><b>IMU</b></span>
+    <div class="seg" id="imuSeg"><button id="imuOn" disabled>On</button><button id="imuOff" disabled>Off</button></div>
+  </div>
+  <div class="rtkbox">
+    <span class="pill" id="lidarPill" title="LiDAR scans arriving (/scan)"><i></i><b>LiDAR</b></span>
+    <div class="seg" id="lidarSeg"><button id="lidarOn" disabled>On</button><button id="lidarOff" disabled>Off</button></div>
+  </div>
   <span class="pill" id="roverPill" title="Scout chassis over CAN: wheel odometry on /odom"><i></i><b>Rover</b></span>
   <a class="pill" id="loupePill" target="_blank" rel="noopener" title="EM Loupe instrument on the Ethernet (loupe_link)"><i></i><b>Loupe</b></a>
   <span id="clock"></span>
@@ -138,6 +160,20 @@
         <button id="start">Start survey</button>
         <button id="stop">Emergency stop</button>
         <button id="resetHeading" title="The EKF heading starts again from 0° here; the IMU is not reset">Reset EKF orientation</button>
+      </div>
+      <div class="lines">
+        <button id="linesToggle" title="Lay out other survey lines for a test">▸ Test lines</button>
+        <div id="linesForm" hidden>
+          <div class="form">
+            <label>Lines<input id="planLines" type="number" min="1" max="40" step="1"></label>
+            <label>Length (m)<input id="planLength" type="number" min="1" max="300" step="0.5"></label>
+            <label>Spacing (m)<input id="planSpacing" type="number" min="0.5" max="30" step="0.5"></label>
+            <label>Headland (m)<input id="planHeadland" type="number" min="0" max="30" step="0.5"></label>
+            <label>Next line<select id="planSide"><option value="right">to the right</option><option value="left">to the left</option></select></label>
+          </div>
+          <div class="meta" id="planNote"></div>
+          <button id="planApply" disabled>Lay out these lines</button>
+        </div>
       </div>
       <div class="log">
         <div class="head" id="logHead"><i></i><span class="k">Path log</span><span class="run" id="logRun">not running</span></div>
@@ -213,6 +249,7 @@ topic('/estimated_pose', 'geometry_msgs/PoseStamped', 50).subscribe(m => {
   state.pose = { x: m.pose.position.x, y: m.pose.position.y, yaw: 2 * Math.atan2(q.z, q.w) };
 });
 topic('/scan', 'sensor_msgs/LaserScan', 200).subscribe(m => {
+  seen.lidar = Date.now();
   state.scan = [];
   if (!state.pose) return;
   const c = Math.cos(state.pose.yaw), s = Math.sin(state.pose.yaw);
@@ -280,7 +317,18 @@ function renderConnections() {
     else if (status === 2) setStatusPill('rtkPill', 'warn', 'RTK · float');
     else setStatusPill('rtkPill', 'bad', status >= 0 ? 'RTK · none' : 'RTK · no fix');
   }
-  setStatusPill('imuPill', fresh(seen.imu) ? 'on' : '', fresh(seen.imu) ? 'IMU' : 'IMU · no data');
+  const sensors = fresh(seen.sensorsAt || 0) ? seen.sensors : null;
+  const sensorText = (name, label) => {
+    const st = sensors && sensors[name];
+    if (st && st.stage === 'error') return ['bad', `${label} · error`];
+    if (st && !st.on) return ['', `${label} · off`];
+    return ['', `${label} · no data`];
+  };
+  if (fresh(seen.imu)) setStatusPill('imuPill', 'on', 'IMU'); else setStatusPill('imuPill', ...sensorText('imu', 'IMU'));
+  if (fresh(seen.lidar || 0)) setStatusPill('lidarPill', 'on', 'LiDAR');
+  else setStatusPill('lidarPill', ...sensorText('lidar', 'LiDAR'));
+  const rtkOff = seen.rtkStatus && fresh(seen.rtkSwitch || 0) && seen.rtkStatus.stage === 'off';
+  if (rtkOff && !fresh(seen.gps)) { setStatusPill('gpsPill', '', 'GPS · off'); setStatusPill('rtkPill', '', 'RTK · GPS off'); }
   setStatusPill('roverPill', fresh(seen.rover) ? 'on' : '', fresh(seen.rover) ? 'Rover' : 'Rover · not connected');
   renderLoupe(fresh);
 }
@@ -328,6 +376,92 @@ function selectBase(source) {
 }
 document.getElementById('baseVicpos').onclick = () => selectBase('vicpos');
 document.getElementById('baseGs18').onclick = () => selectBase('gs18');
+
+// Sensor On / Off: IMU and LiDAR through sensor_switch, GPS through rtk_switch (off = no correction chain)
+const sensorsSelect = topic('/sensors/select', 'std_msgs/String');
+topic('/sensors/status', 'std_msgs/String').subscribe(m => { seen.sensorsAt = Date.now(); seen.sensors = JSON.parse(m.data); renderSensors(); });
+function setSeg(prefix, live, on, busy, error, tip, surveying) {
+  const seg = document.getElementById(`${prefix}Seg`);
+  for (const [suffix, value] of [['On', true], ['Off', false]]) {
+    const button = document.getElementById(prefix + suffix);
+    button.classList.toggle('active', live && !busy && on === value);
+    button.classList.toggle('switching', live && busy && value);
+    button.disabled = !live || busy || surveying;
+  }
+  seg.classList.toggle('error', live && error);
+  seg.title = tip;
+}
+function renderSensors() {
+  const surveying = !!(state.status && state.status.mode === 'autonomous');
+  const lock = surveying ? ' · pause the survey to switch' : '';
+  const sensorsLive = !!seen.sensors && Date.now() - (seen.sensorsAt || 0) < STALE_MS;
+  for (const [name, label] of [['imu', 'IMU'], ['lidar', 'LiDAR']]) {
+    const st = sensorsLive ? seen.sensors[name] : null;
+    const tip = !st ? `${label} On / Off: available while the rover software runs (./run.sh field)`
+      : `${label}: ${st.stage}${st.message ? ' · ' + st.message : ''}${lock}`;
+    setSeg(name, !!st, !!(st && st.on), false, !!(st && st.stage === 'error'), tip, surveying);
+  }
+  const r = seen.rtkStatus, rtkLive = !!r && Date.now() - (seen.rtkSwitch || 0) < STALE_MS;
+  const busy = rtkLive && !['running', 'error', 'off'].includes(r.stage);
+  const tip = !rtkLive ? 'GPS On / Off: available while the rover software runs (./run.sh field)'
+    : r.stage === 'off' ? `GPS off · On restarts ${BASE_NAMES[r.last] || 'the base'}${lock}`
+    : `GPS on through ${BASE_NAMES[busy ? r.target : r.source] || '—'} · ${r.stage}${lock}`;
+  setSeg('gps', rtkLive, rtkLive && r.stage !== 'off', busy, rtkLive && r.stage === 'error', tip, surveying);
+}
+setInterval(renderSensors, 1000);
+function switchSensor(name, on) {
+  if (name === 'gps') {
+    const r = seen.rtkStatus;
+    if (!r) return;
+    if (!on && !confirm('Turn the GPS off?\n\nThe RTK correction chain stops: no position, so the rover cannot survey until it is back on.')) return;
+    rtkSelect.publish({ data: on ? (r.last || 'vicpos') : 'off' });
+    return;
+  }
+  if (!on && name === 'lidar' && !confirm('Turn the LiDAR off?\n\nThe rover will not see or avoid obstacles.')) return;
+  sensorsSelect.publish({ data: `${name} ${on ? 'on' : 'off'}` });
+}
+for (const name of ['gps', 'imu', 'lidar']) {
+  document.getElementById(`${name}On`).onclick = () => switchSensor(name, true);
+  document.getElementById(`${name}Off`).onclick = () => switchSensor(name, false);
+}
+
+// Test lines: a new grid on the same corner and bearing (the site's surveyed corner when the site is anchored)
+const planTopic = topic('/survey_plan', 'std_msgs/String');
+const planFields = { lines: 'planLines', length: 'planLength', spacing: 'planSpacing', headland: 'planHeadland', side: 'planSide' };
+let planEdited = false;
+document.getElementById('linesToggle').onclick = () => {
+  const form = document.getElementById('linesForm');
+  form.hidden = !form.hidden;
+  document.getElementById('linesToggle').textContent = `${form.hidden ? '▸' : '▾'} Test lines`;
+  planEdited = false;
+  renderPlan();
+};
+for (const id of Object.values(planFields)) document.getElementById(id).oninput = () => { planEdited = true; };
+function renderPlan() {
+  const s = state.status, plan = s && s.plan;
+  if (plan && !planEdited) for (const [key, id] of Object.entries(planFields)) document.getElementById(id).value = plan[key];
+  const surveying = !!(s && s.mode === 'autonomous');
+  document.getElementById('planApply').disabled = !plan || surveying;
+  document.getElementById('planNote').textContent = !plan ? 'Available while the rover software runs (./run.sh field)'
+    : surveying ? 'Pause the survey to change the lines'
+    : plan.anchored ? 'Line 1 starts on the site\'s surveyed corner, along the site\'s bearing. The rover goes back to idle at line 1.'
+    : 'Line 1 starts where the survey was laid out (the first GPS fix). The rover goes back to idle at line 1.';
+}
+setInterval(renderPlan, 1000);
+document.getElementById('planApply').onclick = () => {
+  const value = id => document.getElementById(id).value;
+  const plan = { lines: parseInt(value('planLines'), 10), length: parseFloat(value('planLength')),
+                 spacing: parseFloat(value('planSpacing')), headland: parseFloat(value('planHeadland')), side: value('planSide') };
+  if (!(plan.lines >= 1 && plan.lines <= 40 && plan.length >= 1 && plan.length <= 300 && plan.spacing >= 0.5
+        && plan.spacing <= 30 && plan.headland >= 0 && plan.headland <= 30)) {
+    alert('Lines 1–40, length 1–300 m, spacing 0.5–30 m, headland 0–30 m.');
+    return;
+  }
+  if (!confirm(`Lay out ${plan.lines} line(s) of ${plan.length} m, ${plan.spacing} m apart, each next one to the ${plan.side}, `
+               + `headland ${plan.headland} m?\n\nThe survey restarts at line 1 (idle until Start).`)) return;
+  planTopic.publish({ data: JSON.stringify(plan) });
+  planEdited = false;
+};
 // Path log (path_logger node): the real path and the predicted positions it saves, and how far off they were
 const LOG_STALE_MS = 5000;
 const pathLog = { data: null, at: 0 };
@@ -871,9 +1005,11 @@ function draw() {
   ctx.fillStyle = 'rgba(24, 128, 56, 0.6)';
   for (const [x, y] of state.scan) ctx.fillRect(X(x) - 1, Y(y) - 1, 2, 2);
 
-  drawPredictedTrail(X, Y);
+  // Before Start the rover is only shown where it stands: moving it then is not plotted as a path
+  const started = !!(state.status && state.status.started);
+  if (started) drawPredictedTrail(X, Y);
   // Real path: as the path logger saved it, or the navigator's driven route when no log is running
-  const real = logLive() && pathLog.data.real.length ? pathLog.data.real : state.route;
+  const real = !started ? [] : logLive() && pathLog.data.real.length ? pathLog.data.real : state.route;
   if (real.length) {
     ctx.strokeStyle = '#1e63d6'; ctx.lineWidth = 2.5; ctx.lineJoin = 'round'; ctx.beginPath();
     // A null in the logged path is a position jump (EKF reset, GPS jump): the line breaks there
@@ -893,7 +1029,7 @@ function draw() {
       ctx.stroke();
     });
   }
-  if (state.pose) { drawPrediction(X, Y, scale); drawTrain(X, Y, scale); drawRover(X, Y, scale); }
+  if (state.pose) { if (started) drawPrediction(X, Y, scale); drawTrain(X, Y, scale); drawRover(X, Y, scale); }
   ctx.restore();
 
   ctx.strokeStyle = '#cfd4da'; ctx.lineWidth = 1; ctx.strokeRect(left, top, spanX, spanY);

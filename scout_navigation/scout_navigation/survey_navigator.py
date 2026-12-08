@@ -66,6 +66,8 @@ PARAMETERS = [
     ('towed_length', 0.0), ('start_mode', 'autonomous'), ('wait_at_line_start', False),
     # wait_mid_turn: stop halfway round every turn between lines (instead of at the next line's start) until Start
     ('wait_mid_turn', False),
+    # The IMU yaw rate counts as lost after imu_timeout s; the chassis yaw rate stands in until it is back
+    ('imu_timeout', 0.5),
     # turn_radius 0 = spot turns, > 0 = driven U-turns; headland = extra run past each line end (m)
     ('turn_radius', 0.0), ('headland', 0.0), ('turn_segment_length', 0.5),
     # Driven route for the dashboard: spacing between stored points (m) and publish period (s)
@@ -131,6 +133,12 @@ class SurveyNavigator(Node):
         self.waited_line = 1
         # First step of the turn the rover last stopped halfway round (wait_mid_turn)
         self.waited_turn = None
+        # Set by the first Start of a layout: before it, moving the rover is not recorded as the driven route
+        self.survey_started = False
+        # Last IMU message and the chassis yaw rate that stands in without it
+        self.imu_at = None
+        self.chassis_yaw_rate = 0.0
+        self.imu_lost_logged = False
         self.commanded_speed = 0.0
         # Speed and yaw rate as measured by the chassis or the IMU
         self.measured_speed = 0.0
@@ -191,6 +199,8 @@ class SurveyNavigator(Node):
         self.create_subscription(String, 'survey_mode', self.on_mode, 10)
         # Dashboard "Reset orientation": the present orientation becomes the heading reference again
         self.create_subscription(Empty, 'reset_heading', self.on_reset_heading, 10)
+        # Dashboard "Test lines": a new number of lines, length, spacing, side and headland, while not surveying
+        self.create_subscription(String, 'survey_plan', self.on_plan, 10)
         self.create_timer(self.settings['control_period'], self.control_step)
 
         self.get_logger().info('Waiting for a GNSS fix; the rover must face along line 1')
@@ -219,6 +229,8 @@ class SurveyNavigator(Node):
 
     def record_route(self):
         """Stores the position once the rover has moved route_spacing since the last stored point."""
+        if not self.survey_started:                   # moving the rover before Start is not part of the route
+            return
         position = self.estimator.position
         if not self.route or np.hypot(*(position - self.route[-1])) > self.settings['route_spacing']:
             self.route.append(tuple(map(float, position)))
@@ -241,6 +253,7 @@ class SurveyNavigator(Node):
             'lookahead': self.steering_target(), 'measured_speed': float(self.measured_speed),
             'line': self.current_line(),
             'waiting_at_line_start': self.mode == 'idle' and self.waited_line == self.current_line() > 1,
+            'started': self.survey_started, 'plan': self.plan(), 'imu_fresh': self.imu_fresh(),
             'waiting_mid_turn': self.mode == 'idle' and self.waited_turn is not None
             and self.waited_turn == self.turn_first_step(),
             'lines': len(self.line_starts()),
@@ -307,6 +320,40 @@ class SurveyNavigator(Node):
             return None
         half = 0.5 * self.steps_length(first, self.run_end())
         return float(self.run_remaining()) - half
+
+    def plan(self):
+        """The survey layout as the dashboard's Test lines form shows it."""
+        spacing = self.settings['line_spacing']
+        return {'lines': int(round(self.settings['grid_width'] / abs(spacing))) + 1 if spacing else 1,
+                'length': self.settings['grid_length'], 'spacing': abs(spacing),
+                'side': 'left' if spacing > 0 else 'right', 'headland': self.settings['headland'],
+                'anchored': bool(self.settings['anchor_to_origin'])}
+
+    def on_plan(self, message):
+        """Dashboard Test lines: lay out a new grid on the same corner and bearing, back in idle until Start."""
+        if self.mode == 'autonomous':
+            self.get_logger().warn('Test lines ignored while surveying: pause first')
+            return
+        try:
+            plan = json.loads(message.data)
+            lines, length = int(plan['lines']), float(plan['length'])
+            spacing, headland = float(plan['spacing']), float(plan.get('headland', self.settings['headland']))
+            side = plan.get('side', 'right')
+        except (ValueError, KeyError, TypeError) as error:
+            self.get_logger().warn(f'Test lines not understood: {error}')
+            return
+        if not (1 <= lines <= 40 and 1.0 <= length <= 300.0 and 0.5 <= spacing <= 30.0 and 0.0 <= headland <= 30.0
+                and side in ('left', 'right')):
+            self.get_logger().warn(f'Test lines out of range: {plan}')
+            return
+        self.settings.update(grid_width=(lines - 1) * spacing, grid_length=length, headland=headland,
+                             line_spacing=spacing if side == 'left' else -spacing)
+        self.get_logger().info(f'Test lines: {lines} x {length:g} m, {spacing:g} m apart to the {side}, '
+                               f'headland {headland:g} m')
+        if self.has_fix:
+            self.restart()                            # re-lays the mission on the same grid corner and bearing
+        else:
+            self.survey_started = False
 
     def line_starts(self):
         """Index of the first step of every survey line; detours splice extra steps into a line."""
@@ -418,8 +465,19 @@ class SurveyNavigator(Node):
             self.get_logger().info(line)
 
     def on_odometry(self, message):
-        """Chassis speed, used to predict the motion between GNSS fixes."""
+        """Chassis speed, used to predict the motion between GNSS fixes; its yaw rate stands in without the IMU."""
         self.measured_speed = message.twist.twist.linear.x
+        self.chassis_yaw_rate = message.twist.twist.angular.z
+        if not self.imu_fresh():
+            if not self.imu_lost_logged and self.imu_at is not None:
+                self.get_logger().warn('IMU yaw rate lost: using the chassis yaw rate until it is back')
+            self.imu_lost_logged = self.imu_at is not None
+            self.yaw_rate = self.chassis_yaw_rate
+
+    def imu_fresh(self):
+        """True when an IMU yaw rate arrived within imu_timeout."""
+        return (self.imu_at is not None
+                and (self.get_clock().now() - self.imu_at).nanoseconds * 1e-9 < self.settings['imu_timeout'])
 
     def on_chassis_odometry(self, message):
         """Without an IMU the chassis feedback is the only yaw rate the estimator can integrate."""
@@ -428,6 +486,10 @@ class SurveyNavigator(Node):
 
     def on_imu(self, message):
         """IMU: yaw rate for the estimator, roll and pitch for the LiDAR ground filter."""
+        if self.imu_lost_logged:
+            self.get_logger().info('IMU yaw rate back')
+            self.imu_lost_logged = False
+        self.imu_at = self.get_clock().now()
         self.yaw_rate = message.angular_velocity.z
         self.attitude = roll_pitch(message.orientation)
 
@@ -460,6 +522,7 @@ class SurveyNavigator(Node):
         self.turn_target = None
         self.obstacle_points = np.empty((0, 2))
         self.route = []
+        self.survey_started = False
         if self.mission:
             self.mission = self.mission_for(*self.grid)
             self.publish_path()
@@ -500,6 +563,10 @@ class SurveyNavigator(Node):
     def on_mode(self, message):
         """idle holds the rover, manual hands cmd_vel to the operator, autonomous runs the survey."""
         self.mode = message.data
+        if self.mode == 'autonomous' and not self.survey_started:
+            # The first Start of this layout: the driven route begins here, not where the rover was carried
+            self.survey_started = True
+            self.route = []
         self.get_logger().info(f'mode -> {self.mode}')
         # Leaving autonomy must not leave the last drive command running
         self.halt()

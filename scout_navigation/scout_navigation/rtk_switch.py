@@ -1,6 +1,7 @@
 """RTK base switch: runs the correction chain and swaps it between the UniMelb (VicPos) and the GS18 base.
 
-The dashboard publishes "vicpos" or "gs18" on rtk/select. A switch
+The dashboard publishes "vicpos", "gs18" or "off" (GPS Off: the chain stops, so no GPS data) on rtk/select.
+Changes are refused while the rover is surveying (survey_status mode autonomous). A switch
     1. stops the running chain (the gnss driver keeps running and reconnects on its own),
     2. moves the LattePanda's Wi-Fi when the other base needs it: the GS18 sends its corrections over its own
        Wi-Fi network (profile wifi_gs18), VicPos over the internet (profile wifi_internet),
@@ -70,28 +71,45 @@ class RtkSwitch(Node):
         self.source, self.target = None, self.settings['source']
         self.stage, self.message, self.since = 'starting', '', time.time()
         self.caster_ok, self.processes = None, []
+        self.last_source, self.surveying, self.notice = self.settings['source'], False, ''
         self.requests = queue.Queue()
         self.lock = threading.Lock()
         self.publisher = self.create_publisher(String, 'rtk/status', 1)
         self.create_subscription(String, 'rtk/select', self.on_select, 1)
+        self.create_subscription(String, 'survey_status', self.on_survey_status, 1)
         self.create_timer(1.0, self.publish)
         self.requests.put(self.settings['source'])
         threading.Thread(target=self.worker, daemon=True).start()
 
     # ------------------------------------------------------------------ requests
+    def on_survey_status(self, message):
+        try:
+            self.surveying = json.loads(message.data).get('mode') == 'autonomous'
+        except ValueError:
+            pass
+
     def on_select(self, message):
         source = message.data.strip().lower()
-        if source not in SOURCES:
-            self.get_logger().warn(f'rtk/select: unknown base "{message.data}" (use vicpos or gs18)')
+        if source not in SOURCES and source != 'off':
+            self.get_logger().warn(f'rtk/select: unknown base "{message.data}" (use vicpos, gs18 or off)')
             return
-        self.get_logger().info(f'Switch to {SOURCES[source]} requested')
+        if self.surveying:
+            self.notice = 'not changed while surveying: pause first'
+            self.get_logger().warn(f'rtk/select {source} refused: the rover is surveying')
+            return
+        self.notice = ''
+        self.get_logger().info(f'{"GPS off" if source == "off" else "Switch to " + SOURCES[source]} requested')
         self.requests.put(source)
 
     def set_stage(self, stage, message=''):
         with self.lock:
             self.stage, self.message, self.since = stage, message, time.time()
-        log = self.get_logger().error if stage == 'error' else self.get_logger().info
-        log(f'RTK base {SOURCES.get(self.target, self.target)}: {stage}{": " + message if message else ""}')
+        line = f'RTK base {SOURCES.get(self.target, self.target)}: {stage}{": " + message if message else ""}'
+        # One call site per severity: rclpy refuses one call site logging at changing severities
+        if stage == 'error':
+            self.get_logger().error(line)
+        else:
+            self.get_logger().info(line)
 
     def worker(self):
         while rclpy.ok():
@@ -103,6 +121,13 @@ class RtkSwitch(Node):
             while not self.requests.empty():          # only the latest request counts
                 source = self.requests.get()
             if source == self.source and self.stage == 'running':
+                continue
+            if source == 'off':
+                self.target = 'off'
+                self.set_stage('stopping', 'GPS off: stopping the correction chain')
+                self.stop_chain()
+                self.source = None
+                self.set_stage('off', 'GPS off (no corrections, no position)')
                 continue
             try:
                 self.switch(source)
@@ -141,7 +166,7 @@ class RtkSwitch(Node):
                 time.sleep(2)
         commands = chain_commands(source, self.settings['gs18_link'], self.settings.__getitem__)
         self.start_chain(commands)
-        self.source = source
+        self.source = self.last_source = source
         waiting = f'caster {host}:{port} did not answer yet; the bridge keeps trying'
         self.set_stage('running', '' if self.caster_ok else waiting)
 
@@ -186,7 +211,8 @@ class RtkSwitch(Node):
                       'since': round(self.since, 1), 'caster_ok': self.caster_ok,
                       'wifi': active_wifi(self.settings['wifi_device']),
                       'switch_wifi': self.settings['switch_wifi'] == 'true', 'sources': SOURCES,
-                      'running': [name for name, p in self.processes if p.poll() is None]}
+                      'running': [name for name, p in self.processes if p.poll() is None],
+                      'last': self.last_source, 'notice': self.notice}
         self.publisher.publish(String(data=json.dumps(status)))
 
 

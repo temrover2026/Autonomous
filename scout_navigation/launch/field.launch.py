@@ -8,7 +8,7 @@ from launch.actions import (DeclareLaunchArgument, ExecuteProcess, IncludeLaunch
                             TimerAction)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.substitutions import FindPackageShare
 from scout_navigation.rtk_chains import chain_commands
@@ -73,6 +73,9 @@ def generate_launch_description():
             os.path.join('~/temrover_bags', time.strftime('field_%Y%m%d_%H%M%S')))),
         DeclareLaunchArgument('gnss', default_value='true'),
         DeclareLaunchArgument('lidar', default_value='true'),
+        DeclareLaunchArgument('sensor_switch', default_value='true',
+                              description='IMU and LiDAR run under sensor_switch (dashboard On / Off); '
+                                          'imu:= and lidar:= are then how they start'),
         DeclareLaunchArgument('camera', default_value='true'),
         # The team's LG290P bridge: finds the receiver's port, feeds it NTRIP corrections, serves its NMEA on TCP
         DeclareLaunchArgument('rtk_bridge', default_value=os.path.expanduser('~/ros2_ws/rtk_gps_bridge.py')),
@@ -107,7 +110,13 @@ def generate_launch_description():
                 {'site': LaunchConfiguration('site'), 'payload': LaunchConfiguration('payload'),
                  'imu': LaunchConfiguration('imu'), 'imu_source': LaunchConfiguration('imu_source'),
                  'imu_plot': LaunchConfiguration('imu_plot'), 'i2c_bus': LaunchConfiguration('i2c_bus'),
-                 'calibration_dir': LaunchConfiguration('calibration_dir')}),
+                 'calibration_dir': LaunchConfiguration('calibration_dir'),
+                 'sensor_switch': LaunchConfiguration('sensor_switch')}),
+        # IMU and LiDAR On / Off from the dashboard (or started here directly with sensor_switch:=false)
+        Node(package='scout_navigation', executable='sensor_switch', name='sensor_switch', output='screen',
+             condition=IfCondition(LaunchConfiguration('sensor_switch')),
+             parameters=[{name: LaunchConfiguration(name) for name in
+                          ('imu', 'lidar', 'imu_source', 'imu_plot', 'i2c_bus', 'calibration_dir', 'lidar_port')}]),
         ExecuteProcess(cmd=['ros2', 'bag', 'record', '-o', LaunchConfiguration('bag_dir')] + RECORDED_TOPICS,
                        name='bag_record', output='screen', condition=IfCondition(LaunchConfiguration('record'))),
         include(os.path.join(LAUNCH, 'dashboard.launch.py'), {'usb_camera': LaunchConfiguration('camera')}),
@@ -135,7 +144,8 @@ def generate_launch_description():
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(PathJoinSubstitution(
                 [FindPackageShare('sllidar_ros2'), 'launch', 'sllidar_s2_launch.py'])),
-            condition=IfCondition(LaunchConfiguration('lidar')),
+            condition=IfCondition(PythonExpression(["'", LaunchConfiguration('lidar'), "' == 'true' and '",
+                                                    LaunchConfiguration('sensor_switch'), "' != 'true'"])),
             launch_arguments={'serial_port': LaunchConfiguration('lidar_port'),
                               'frame_id': 'lidar_link'}.items()),
     ])

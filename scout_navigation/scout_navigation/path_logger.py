@@ -119,6 +119,9 @@ class PathLogger(Node):
             return
         if not (math.isfinite(x) and math.isfinite(y)):
             return
+        # Nothing before the first Start: carrying or lining up the rover is not part of the run
+        if not s.get('started', True):
+            return
         speed = float(s.get('measured_speed', s.get('speed', 0.0)) or 0.0)
         rate = float(s.get('yaw_rate', 0.0) or 0.0)
         moving = abs(speed) >= 0.05 or abs(rate) >= 0.02

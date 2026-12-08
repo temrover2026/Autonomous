@@ -42,6 +42,7 @@ setup(
             'path_logger = scout_navigation.path_logger:main',
             'loupe_link = scout_navigation.loupe_link:main',
             'rtk_switch = scout_navigation.rtk_switch:main',
+            'sensor_switch = scout_navigation.sensor_switch:main',
         ],
     },
 )
