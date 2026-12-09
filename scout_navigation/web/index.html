@@ -94,6 +94,9 @@
   #plotView { position: absolute; inset: 0; padding: 40px 12px 12px; z-index: 1; background: #fff; display: flex;
     align-items: center; justify-content: center; border-radius: 12px; box-sizing: border-box; }
   #plotView[hidden] { display: none; }
+  /* Side by side: the map in the left half, the Loupe plot in the right half */
+  #map.split #mapCanvas { width: 50%; }
+  #map.split #plotView { left: 50%; border-left: 1px solid var(--border); border-radius: 0 12px 12px 0; }
   #plotImg { max-width: 100%; max-height: 100%; object-fit: contain; }
   #plotNote { position: absolute; color: var(--muted); font-size: 13px; }
   .loupemsg { background: #fbebeb; border: 1px solid #f1b5b0; color: #8c1d18; border-radius: 10px; padding: 8px 11px;
@@ -159,7 +162,7 @@
       <canvas id="mapCanvas"></canvas>
       <div class="maptabs">
         <select id="plotName" hidden title="Which of the EM Loupe's Data page plots"></select>
-        <div class="seg" id="viewSeg"><button id="viewMap" class="active">Map</button><button id="viewPlot">Loupe plot</button></div>
+        <div class="seg" id="viewSeg" style="grid-template-columns: 1fr 1fr 1fr"><button id="viewMap" class="active">Map</button><button id="viewSplit">Side by side</button><button id="viewPlot">Loupe plot</button></div>
       </div>
       <div id="plotView" hidden><img id="plotImg" alt=""><div id="plotNote">Waiting for the Loupe's plot…</div></div>
     </div>
@@ -389,16 +392,32 @@ function askPlot() {
   plotSelect.publish({ data: JSON.stringify({ name: plotState.name, x: Math.round(view.clientWidth * dpr),
                                               y: Math.round(view.clientHeight * dpr) }) });
 }
-function showPlot(shown) {
+// mode: 'map', 'split' (map left, Loupe plot right) or 'plot'; remembered per browser
+function showView(mode) {
+  const shown = mode !== 'map';
   plotState.shown = shown;
+  document.getElementById('map').classList.toggle('split', mode === 'split');
   document.getElementById('plotView').hidden = !shown;
   plotNameElem.hidden = !shown;
-  document.getElementById('viewMap').classList.toggle('active', !shown);
-  document.getElementById('viewPlot').classList.toggle('active', shown);
-  if (shown) askPlot(); else plotSelect.publish({ data: 'off' });
+  for (const [id, value] of [['viewMap', 'map'], ['viewSplit', 'split'], ['viewPlot', 'plot']]) {
+    document.getElementById(id).classList.toggle('active', mode === value);
+  }
+  try { localStorage.setItem('mapView', mode); } catch (e) { /* not remembered */ }
+  if (shown) {
+    document.getElementById('plotImg').removeAttribute('src');
+    plotState.at = 0;
+    // Ask once the new layout has its size, so the Loupe draws the plot to fit
+    requestAnimationFrame(askPlot);
+  } else {
+    plotSelect.publish({ data: 'off' });
+  }
 }
-document.getElementById('viewMap').onclick = () => showPlot(false);
-document.getElementById('viewPlot').onclick = () => showPlot(true);
+document.getElementById('viewMap').onclick = () => showView('map');
+document.getElementById('viewSplit').onclick = () => showView('split');
+document.getElementById('viewPlot').onclick = () => showView('plot');
+let startView = 'map';
+try { startView = localStorage.getItem('mapView') || 'map'; } catch (e) { /* map */ }
+if (startView !== 'map') ros.on('connection', () => showView(startView));
 plotNameElem.onchange = () => {
   plotState.name = plotNameElem.value;
   try { localStorage.setItem('loupePlot', plotState.name); } catch (e) { /* not remembered */ }
