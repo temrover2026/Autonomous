@@ -127,10 +127,21 @@ for reserved in $RESERVED; do
     [[ $loupe == "$reserved" ]] && echo "WARNING: $loupe is reserved for the laptop or a Pico in the Ethernet plan (PicoLattePandaLink). Change the Loupe's or theirs."
 done
 
+# Is one of the addresses SAVED in the Ethernet connection on the Loupe's network? A route alone is not enough
+# (after a reboot the link-local route moved to the Ethernet with no 169.254 address on it, and the Loupe could
+# not answer: 9 Dec), and an address added by hand with `ip addr add` is gone after a reboot or a replug.
+covers() {
+    python3 - "$loupe" "$@" << 'PYEOF'
+import ipaddress, sys
+loupe = ipaddress.ip_address(sys.argv[1])
+print(any(loupe in ipaddress.ip_interface(a.strip()).network for a in sys.argv[2:] if a.strip()))
+PYEOF
+}
+saved=$(nmcli -g ipv4.addresses connection show "$CON" | tr ',' ' ')
 local_address=""
-route=$(ip route get "$loupe" 2> /dev/null || true)
-if [[ $route == *" dev $DEV "* && $route != *" via "* ]]; then
-    echo "The LattePanda's Ethernet is already on the Loupe's network"
+if [[ $(covers $saved) == True ]]; then
+    echo "The Ethernet connection already has an address on the Loupe's network: $saved"
+    for address in $saved; do ip addr add "$address" dev "$DEV" 2> /dev/null || true; done
 else
     # A second address on the Loupe's network: .250 (.249 if the Loupe is .250) in its /24, or for a
     # link-local Loupe in 169.254.0.0/16, so the whole link-local range goes out of the Ethernet
@@ -178,11 +189,10 @@ fi
 scheme=http
 [[ $found == 443 || $found == 8443 ]] && scheme=https
 # The Loupe's page opens its live connections (websockets) on port 50800: forward that too when it is open
-extra=""
-if timeout 2 bash -c "exec 3<> /dev/tcp/$loupe/50800" 2> /dev/null; then
-    extra=50800
-else
-    echo "Note: port 50800 (the page's live connections) does not answer; the page may load without live data"
+# Always forwarded: the Loupe's page needs it, and it may simply not have answered yet (a rerun wrote it empty: 9 Dec)
+extra=50800
+if ! timeout 2 bash -c "exec 3<> /dev/tcp/$loupe/50800" 2> /dev/null; then
+    echo "Note: port 50800 (the page's live connections) does not answer yet; it is forwarded anyway"
 fi
 
 # Save the mDNS name only when the system's own lookup resolves it (then a new link-local address after a
