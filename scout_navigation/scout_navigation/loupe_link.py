@@ -133,6 +133,12 @@ def main(args=None):
             config_path = self.declare_parameter('config', CONFIG).value
             config = read_config(config_path)
             self.host = self.declare_parameter('host', '').value or config.get('LOUPE_HOST', '')
+            # Connect by the saved address: the Loupe's mDNS name stops resolving at times (9 Dec) while its
+            # address still answers; the name only finds the Loupe again when the address stops answering
+            self.name = self.host
+            address = config.get('LOUPE_ADDRESS', '')
+            if address and not self.declare_parameter('use_name', False).value:
+                self.host = address
             self.port = int(self.declare_parameter('port', 0).value or config.get('LOUPE_PORT', 80))
             self.scheme = self.declare_parameter('scheme', '').value or config.get('LOUPE_SCHEME', 'http')
             self.listen_port = int(self.declare_parameter('listen_port', 8090).value)
@@ -191,12 +197,29 @@ def main(args=None):
                 self.latency = probe(self.host, self.port)
                 if self.latency is not None:
                     self.last_seen = time.time()
+                elif self.name and self.name != self.host:
+                    self.find_again()
             finally:
                 self.checking.release()
 
+        def find_again(self):
+            """The address stopped answering: look the Loupe up by name (it may have a new 169.254 address)."""
+            try:
+                found = socket.getaddrinfo(self.name, self.port, socket.AF_INET)[0][4][0]
+            except (OSError, IndexError):
+                return
+            if found != self.host and probe(found, self.port) is not None:
+                self.get_logger().info(f'Loupe found again by name {self.name}: {self.host} -> {found}')
+                self.host = found
+                for forwarder in self.forwarders:
+                    forwarder.host = found
+                if self.worker:
+                    self.worker.host = found
+
         def publish(self):
             status = {
-                'configured': bool(self.host), 'host': self.host, 'port': self.port, 'scheme': self.scheme,
+                'configured': bool(self.host), 'host': self.host, 'name': self.name, 'port': self.port,
+                'scheme': self.scheme,
                 'reachable': self.latency is not None,
                 'latency_ms': round(self.latency, 1) if self.latency is not None else None,
                 'last_seen': self.last_seen, 'proxy_port': self.listen_port,
