@@ -4,6 +4,8 @@
 #                  [rtk:=vicpos (current, default) | rtk:=gs18 (GS18 base) [gs18_link:=wlan|radio|tcp]]
 #                  the dashboard's RTK base buttons switch between them while running (rtk_switch:=false: off)
 #   ./run.sh sim   [site:=south_lawn.yaml] [gz_args:='-r -s -v 2'] ...
+#   ./run.sh preview [site:=south_lawn_north.yaml] [payload:=survey.yaml]   dashboard + planner, no hardware:
+#                  see the site's lines and lay out Test lines (saved for the next field run with that site)
 #   ./run.sh stop  stops a running field or sim launch and every node it started
 # EM Loupe over Ethernet: once, sudo ./loupe_setup.sh; then field opens its dashboard on port 8090 (loupe:=false: off)
 # A bare site or payload file name is looked up in the package's config folder.
@@ -76,12 +78,16 @@ case "$mode" in
         echo "Dashboard: http://$(hostname -I | awk '{print $1}'):8000  (over Tailscale: http://$(hostname):8000)"
         exec ros2 launch scout_navigation field.launch.py "${arguments[@]}"
         ;;
+    preview)
+        echo "Dashboard (preview, no hardware): http://$(hostname -I | awk '{print $1}'):8000  (over Tailscale: http://$(hostname):8000)"
+        exec ros2 launch scout_navigation dashboard.launch.py planner:=true "${arguments[@]}"
+        ;;
     sim)
         echo "Dashboard: http://localhost:8000"
         exec ros2 launch scout_navigation sim.launch.py "${arguments[@]}"
         ;;
     *)
-        sed -n '2,7p' "$0"
+        sed -n '2,10p' "$0"
         exit 1
         ;;
 esac

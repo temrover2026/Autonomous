@@ -45,7 +45,8 @@ def generate_launch_description():
 
         Node(package='scout_navigation', executable='survey_navigator', name='survey_navigator',
              output='screen', emulate_tty=True,
-             parameters=[SURVEY, ROVER, LaunchConfiguration('payload'), LaunchConfiguration('site')],
+             parameters=[SURVEY, ROVER, LaunchConfiguration('payload'), LaunchConfiguration('site'),
+                         {'site_file': LaunchConfiguration('site')}],
              # Calibrated gyro and accelerometer from imu_cal_live; imu_driver publishes imu/data itself
              remappings=[('imu/data', PythonExpression(
                  ["'/imu/gyr_cal' if '", LaunchConfiguration('imu_source'), "' == 'controls' else 'imu/data'"]))]),

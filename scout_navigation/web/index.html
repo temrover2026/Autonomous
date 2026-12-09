@@ -92,6 +92,8 @@
     border: 1px solid var(--border); background: var(--card); min-width: 0; }
   #planApply { background: var(--blue); color: #fff; padding: 9px; }
   #planApply:disabled { opacity: .45; cursor: not-allowed; }
+  #planReset { background: #e8ebef; color: var(--text); font-weight: 500; padding: 8px; }
+  #planReset:disabled { opacity: .45; cursor: not-allowed; }
   .lines .meta { font-size: 12px; color: var(--muted); }
   .plots { position: relative; padding-top: 32px; }
   #imuTab { position: absolute; top: 6px; right: 12px; z-index: 1; font-size: 12px; font-weight: 500; padding: 4px 11px;
@@ -173,6 +175,7 @@
           </div>
           <div class="meta" id="planNote"></div>
           <button id="planApply" disabled>Lay out these lines</button>
+          <button id="planReset" hidden title="Forget the saved test lines for this site">Back to the site file's lines</button>
         </div>
       </div>
       <div class="log">
@@ -442,10 +445,16 @@ function renderPlan() {
   if (plan && !planEdited) for (const [key, id] of Object.entries(planFields)) document.getElementById(id).value = plan[key];
   const surveying = !!(s && s.mode === 'autonomous');
   document.getElementById('planApply').disabled = !plan || surveying;
-  document.getElementById('planNote').textContent = !plan ? 'Available while the rover software runs (./run.sh field)'
+  const reset = document.getElementById('planReset');
+  reset.hidden = !(plan && plan.custom);
+  reset.disabled = surveying;
+  const site = plan && plan.site ? plan.site : 'this site';
+  document.getElementById('planNote').textContent = !plan ? 'Available with the rover software (./run.sh field) or the preview (./run.sh preview)'
     : surveying ? 'Pause the survey to change the lines'
-    : plan.anchored ? 'Line 1 starts on the site\'s surveyed corner, along the site\'s bearing. The rover goes back to idle at line 1.'
-    : 'Line 1 starts where the survey was laid out (the first GPS fix). The rover goes back to idle at line 1.';
+    : (plan.anchored ? 'Line 1 starts on the site\'s surveyed corner, along the site\'s bearing.'
+                     : 'Line 1 starts where the survey was laid out (the first GPS fix).')
+      + ` Saved for ${site}: the next start with it uses these lines.`
+      + (plan.custom ? ' (Test lines in use.)' : ' (The site file\'s own lines.)');
 }
 setInterval(renderPlan, 1000);
 document.getElementById('planApply').onclick = () => {
@@ -460,6 +469,11 @@ document.getElementById('planApply').onclick = () => {
   if (!confirm(`Lay out ${plan.lines} line(s) of ${plan.length} m, ${plan.spacing} m apart, each next one to the ${plan.side}, `
                + `headland ${plan.headland} m?\n\nThe survey restarts at line 1 (idle until Start).`)) return;
   planTopic.publish({ data: JSON.stringify(plan) });
+  planEdited = false;
+};
+document.getElementById('planReset').onclick = () => {
+  if (!confirm('Go back to the site file\'s own lines and forget the saved test lines for this site?')) return;
+  planTopic.publish({ data: JSON.stringify({ reset: true }) });
   planEdited = false;
 };
 // Path log (path_logger node): the real path and the predicted positions it saves, and how far off they were

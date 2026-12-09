@@ -9,6 +9,8 @@ A mission is a list of steps: ('drive', start, end) along a survey line, ('headl
 turn or the run past a line end, and ('turn', angle) for a spot turn. control_step() runs at 20 Hz.
 """
 import json
+import os
+import time
 
 import numpy as np
 import rclpy
@@ -68,6 +70,8 @@ PARAMETERS = [
     ('wait_mid_turn', False),
     # The IMU yaw rate counts as lost after imu_timeout s; the chassis yaw rate stands in until it is back
     ('imu_timeout', 0.5),
+    # Test lines from the dashboard are saved per site file and used again at the next start with that site
+    ('plan_file', '~/.config/tem-rover/test_lines.json'), ('site_file', ''),
     # turn_radius 0 = spot turns, > 0 = driven U-turns; headland = extra run past each line end (m)
     ('turn_radius', 0.0), ('headland', 0.0), ('turn_segment_length', 0.5),
     # Driven route for the dashboard: spacing between stored points (m) and publish period (s)
@@ -109,11 +113,15 @@ def path_message(points):
     return message
 
 
+# The settings a Test lines plan changes
+PLAN_SETTINGS = ('grid_width', 'grid_length', 'line_spacing', 'headland')
+
+
 class SurveyNavigator(Node):
     """The only node that publishes /cmd_vel: follows the mission step by step."""
 
-    def __init__(self):
-        super().__init__('survey_navigator')
+    def __init__(self, **node_options):
+        super().__init__('survey_navigator', **node_options)
         for name, default in PARAMETERS:
             self.declare_parameter(name, default)
         self.settings = {name: self.get_parameter(name).value for name, _ in PARAMETERS}
@@ -201,6 +209,19 @@ class SurveyNavigator(Node):
         self.create_subscription(Empty, 'reset_heading', self.on_reset_heading, 10)
         # Dashboard "Test lines": a new number of lines, length, spacing, side and headland, while not surveying
         self.create_subscription(String, 'survey_plan', self.on_plan, 10)
+        # The site file's own layout (Back to the site lines), then any test lines saved for this site
+        self.site_layout = {name: self.settings[name] for name in PLAN_SETTINGS}
+        saved = self.saved_plans().get(self.settings['site_file'])
+        if saved and self.settings['site_file']:
+            self.settings.update(saved['settings'])
+            self.get_logger().info(f'Test lines saved for this site: {self.plan_text()}')
+        # A grid anchored on the site corner needs no position: lay it out now, so the dashboard shows it
+        # before the first fix (and in preview mode, which has no GNSS)
+        if self.settings['anchor_to_origin']:
+            bearing = self.settings['grid_bearing']
+            self.grid = (bearing, np.zeros(2))
+            self.mission = self.mission_for(bearing, np.zeros(2))
+            self.publish_path()
         self.create_timer(self.settings['control_period'], self.control_step)
 
         self.get_logger().info('Waiting for a GNSS fix; the rover must face along line 1')
@@ -327,7 +348,48 @@ class SurveyNavigator(Node):
         return {'lines': int(round(self.settings['grid_width'] / abs(spacing))) + 1 if spacing else 1,
                 'length': self.settings['grid_length'], 'spacing': abs(spacing),
                 'side': 'left' if spacing > 0 else 'right', 'headland': self.settings['headland'],
-                'anchored': bool(self.settings['anchor_to_origin'])}
+                'anchored': bool(self.settings['anchor_to_origin']),
+                'custom': any(self.settings[name] != self.site_layout[name] for name in PLAN_SETTINGS),
+                'site': os.path.basename(self.settings['site_file'])}
+
+    def saved_plans(self):
+        """{site file: {'settings': {...}, 'saved': time}} from plan_file; {} when there is none."""
+        try:
+            with open(os.path.expanduser(self.settings['plan_file'])) as file:
+                plans = json.load(file)
+            return plans if isinstance(plans, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_plan(self, settings):
+        """Stores (or with None removes) this site's test lines in plan_file."""
+        site = self.settings['site_file']
+        if not site:
+            return
+        plans = self.saved_plans()
+        if settings is None:
+            plans.pop(site, None)
+        else:
+            plans[site] = {'settings': settings, 'saved': time.strftime('%Y-%m-%d %H:%M')}
+        path = os.path.expanduser(self.settings['plan_file'])
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w') as file:
+                json.dump(plans, file, indent=1)
+        except OSError as error:
+            self.get_logger().warn(f'Test lines not saved: {error}')
+
+    def plan_text(self):
+        p = self.plan()
+        return (f'{p["lines"]} x {p["length"]:g} m, {p["spacing"]:g} m apart to the {p["side"]}, '
+                f'headland {p["headland"]:g} m')
+
+    def relay(self):
+        """The new layout on the same corner and bearing, back in idle at line 1 until Start."""
+        if self.mission:
+            self.restart()
+        else:
+            self.survey_started = False
 
     def on_plan(self, message):
         """Dashboard Test lines: lay out a new grid on the same corner and bearing, back in idle until Start."""
@@ -336,6 +398,12 @@ class SurveyNavigator(Node):
             return
         try:
             plan = json.loads(message.data)
+            if plan.get('reset'):
+                self.settings.update(self.site_layout)
+                self.save_plan(None)
+                self.get_logger().info(f'Back to the site file lines: {self.plan_text()}')
+                self.relay()
+                return
             lines, length = int(plan['lines']), float(plan['length'])
             spacing, headland = float(plan['spacing']), float(plan.get('headland', self.settings['headland']))
             side = plan.get('side', 'right')
@@ -346,14 +414,12 @@ class SurveyNavigator(Node):
                 and side in ('left', 'right')):
             self.get_logger().warn(f'Test lines out of range: {plan}')
             return
-        self.settings.update(grid_width=(lines - 1) * spacing, grid_length=length, headland=headland,
-                             line_spacing=spacing if side == 'left' else -spacing)
-        self.get_logger().info(f'Test lines: {lines} x {length:g} m, {spacing:g} m apart to the {side}, '
-                               f'headland {headland:g} m')
-        if self.has_fix:
-            self.restart()                            # re-lays the mission on the same grid corner and bearing
-        else:
-            self.survey_started = False
+        layout = {'grid_width': (lines - 1) * spacing, 'grid_length': length, 'headland': headland,
+                  'line_spacing': spacing if side == 'left' else -spacing}
+        self.settings.update(layout)
+        self.save_plan(layout)
+        self.get_logger().info(f'Test lines: {self.plan_text()}')
+        self.relay()
 
     def line_starts(self):
         """Index of the first step of every survey line; detours splice extra steps into a line."""
