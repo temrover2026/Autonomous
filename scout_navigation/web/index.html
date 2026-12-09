@@ -438,14 +438,9 @@ setInterval(() => {
   note.hidden = !!plotState.at && reachable;
   note.textContent = !reachable ? 'The EM Loupe is not connected' : 'Waiting for the Loupe\'s plot…';
 }, 1000);
-document.getElementById('loupeStart').onclick = () => {
-  if (confirm('Start an EM Loupe acquisition now?\n\nThe Tx loop is energised and the data goes into the Loupe\'s current project.')) {
-    loupeAcquire.publish({ data: 'start' });
-  }
-};
-document.getElementById('loupeStop').onclick = () => {
-  if (confirm('Stop (abort) the EM Loupe acquisition in progress?')) loupeAcquire.publish({ data: 'stop' });
-};
+// Pressed at once, as on the Loupe's own page (no extra prompt); a question the Loupe itself asks is still shown
+document.getElementById('loupeStart').onclick = () => loupeAcquire.publish({ data: 'start' });
+document.getElementById('loupeStop').onclick = () => loupeAcquire.publish({ data: 'stop' });
 function renderConnections() {
   const now = Date.now(), fresh = at => now - at < STALE_MS, fix = seen.fix;
   if (!fresh(seen.gps)) {
