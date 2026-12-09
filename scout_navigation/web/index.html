@@ -7,6 +7,7 @@
      yaw_rate) and the pure-pursuit point it steers to (survey_status lookahead).
      path_log (path_logger): the saved real path, saved predicted positions and the prediction error.
      rtk/status (rtk_switch): the RTK base station buttons and GPS On / Off, which publish rtk/select (vicpos | gs18 | off).
+     network/status (network_status): the Tailscale pill (online / offline / off, Wi-Fi, Ethernet cable).
      sensors/status (sensor_switch): IMU and LiDAR On / Off, which publish sensors/select ("imu on", "lidar off", ...).
      Test lines publish survey_plan (JSON: lines, length, spacing, side, headland).
      loupe/status (loupe_link): the Loupe pill, which links to the Loupe's own dashboard on port 8090.
@@ -109,6 +110,7 @@
 <header>
   <h1>TEMRover Survey</h1>
   <span class="pill" id="link"><i></i>link</span>
+  <span class="pill" id="tailscalePill" title="Is the LattePanda on Tailscale (network_status)"><i></i><b>Tailscale</b></span>
   <div class="rtkbox">
     <span class="pill" id="gpsPill" title="GPS receiver: position fix on /gps/fix"><i></i><b>GPS</b></span>
     <div class="seg" id="gpsSeg"><button id="gpsOn" disabled>On</button><button id="gpsOff" disabled>Off</button></div>
@@ -340,6 +342,24 @@ function renderConnections() {
 }
 setInterval(renderConnections, 1000);
 renderConnections();
+// Tailscale pill (network_status): is the LattePanda reachable over Tailscale, plus its Wi-Fi and cable
+topic('/network/status', 'std_msgs/String').subscribe(m => { seen.networkAt = Date.now(); seen.network = JSON.parse(m.data); renderNetwork(); });
+function renderNetwork() {
+  const n = seen.network, live = !!n && Date.now() - (seen.networkAt || 0) < 10000;
+  const pill = document.getElementById('tailscalePill');
+  if (!live) {
+    setStatusPill('tailscalePill', '', 'Tailscale · ?');
+    pill.title = 'No network status from the LattePanda (network_status runs with the dashboard)';
+    return;
+  }
+  const level = { online: 'on', offline: 'warn', off: '' }[n.tailscale];
+  setStatusPill('tailscalePill', level, { online: 'Tailscale', offline: 'Tailscale · offline', off: 'Tailscale · off' }[n.tailscale]);
+  pill.title = (n.tailscale === 'online' ? `On Tailscale: http://${n.tailscale_ip}:8000 (${n.tailscale_name})`
+      : n.tailscale === 'offline' ? 'Tailscale runs but has no internet (on the GS18 Wi-Fi?): use the cable, http://10.100.239.126:8000'
+      : 'Tailscale is not running on the LattePanda')
+    + ` · Wi-Fi: ${n.wifi || 'none'} · Ethernet cable: ${n.ethernet_cable ? 'connected' : 'not connected'}`;
+}
+setInterval(renderNetwork, 2000);
 // RTK base station (rtk_switch): UniMelb (VicPos) over the internet or the GS18 over its own Wi-Fi
 const rtkSelect = topic('/rtk/select', 'std_msgs/String');
 const CABLE_HOSTS = ['10.100.239.126', 'localhost', '127.0.0.1'];

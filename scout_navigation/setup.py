@@ -43,6 +43,7 @@ setup(
             'loupe_link = scout_navigation.loupe_link:main',
             'rtk_switch = scout_navigation.rtk_switch:main',
             'sensor_switch = scout_navigation.sensor_switch:main',
+            'network_status = scout_navigation.network_status:main',
         ],
     },
 )

@@ -21,7 +21,7 @@ shift || true
 # mentions a node name is left alone; a node that outlives its launch keeps the IMU, LiDAR or GNSS port busy
 PROGRAMS='/lib/[^ ]+/(survey_navigator|scout_can_bridge|imu_raw_live|imu_cal_live|heading_live|print_headings'
 PROGRAMS+='|imu_driver|sllidar_node|nmea_tcpclient_driver|rosbridge_websocket|web_video_server|usb_cam_node_exe'
-PROGRAMS+='|path_logger|loupe_link|rtk_switch|sensor_switch)( |$)'
+PROGRAMS+='|path_logger|loupe_link|rtk_switch|sensor_switch|network_status)( |$)'
 PROGRAMS+='|http\.server 8000 --directory [^ ]*/scout_navigation/web|ros2 bag record -o |rtk_gps_bridge\.py'
 PROGRAMS+='|scout_navigation\.ntrip_proxy|scout_navigation\.rtk_gps_bridge|/ros2 launch scout_navigation '
 PROGRAMS+='|/ros2 launch sllidar_ros2 '

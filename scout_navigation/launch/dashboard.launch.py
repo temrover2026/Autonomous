@@ -52,6 +52,9 @@ def generate_launch_description():
                           'framerate': 15.0, 'pixel_format': 'yuyv'}],
              remappings=[('image_raw', 'front_camera/image')]),
 
+        # Tailscale, Wi-Fi and Ethernet cable state for the dashboard's Tailscale pill
+        Node(package='scout_navigation', executable='network_status', name='network_status', output='screen'),
+
         # Serves web/index.html
         ExecuteProcess(cmd=['python3', '-m', 'http.server', '8000', '--directory', WEB],
                        output='screen'),
