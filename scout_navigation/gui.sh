@@ -27,7 +27,7 @@ CONFIG="$(ros2 pkg prefix scout_navigation)/share/scout_navigation/config"
 running() { pgrep -f '[/]ros2 launch scout_navigation (field|dashboard)\.launch\.py' > /dev/null; }
 wifi_now() { nmcli -t -f NAME,DEVICE connection show --active | awk -F: -v d="$WIFI_DEVICE" '$2 == d { print $1 }'; }
 urls() {
-    echo "  Dashboard over Tailscale: http://$(hostname | tr 'A-Z' 'a-z'):8000"
+    echo "  Dashboard over Tailscale: http://$(hostname | tr 'A-Z' 'a-z'):8000  or  http://$(tailscale ip -4 2> /dev/null | head -1):8000"
     echo "  Dashboard over the cable: http://10.100.239.126:8000"
 }
 wifi_home() {
