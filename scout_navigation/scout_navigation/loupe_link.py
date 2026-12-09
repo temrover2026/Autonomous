@@ -13,6 +13,10 @@ The Loupe's page (lighttpd, port 80) opens its live connections (websockets /Wor
 It also checks every 2 s that the Loupe answers and publishes loupe/status (std_msgs/String, JSON) for the
 rover dashboard's Loupe pill, which links to the forwarded page.
 
+Acquisition: it keeps a connection to the Loupe's Worker channel (loupe_worker.LoupeWorker) and reports whether the
+Loupe is acquiring (loupe/status "acq"); "start", "start_confirmed" (after an AcqZone confirmation) or "stop" on
+loupe/acquire press the Loupe's acquire button as its own page does (the dashboard's Loupe Start / Stop).
+
 Where the Loupe is comes from ~/.config/tem-rover/loupe.conf, written by loupe_setup.sh (LOUPE_HOST,
 LOUPE_PORT, LOUPE_SCHEME, LOUPE_EXTRA_PORTS), or from the parameters, which win when set.
 """
@@ -121,6 +125,8 @@ def main(args=None):
     from rclpy.node import Node
     from std_msgs.msg import String
 
+    from .loupe_worker import LoupeWorker
+
     class LoupeLink(Node):
         def __init__(self):
             super().__init__('loupe_link')
@@ -147,9 +153,32 @@ def main(args=None):
                         self.get_logger().error(f'Cannot listen on port {listen}: {forwarder.error}')
                 self.get_logger().info(f'Loupe dashboard: {self.scheme}://<this machine>:{self.listen_port}/')
             self.forwarder = self.forwarders[0] if self.forwarders else None
+            # Acquisition state and Start / Stop over the Loupe's own Worker channel (straight to the Loupe)
+            self.worker = None
+            worker_port = int(self.declare_parameter('worker_port', 50800).value)
+            if self.host:
+                self.worker = LoupeWorker(self.host, worker_port, log=self.get_logger().info)
+                self.worker.start()
+            self.create_subscription(String, 'loupe/acquire', self.on_acquire, 10)
             self.checking = threading.Lock()
             self.create_timer(2.0, self.check)
             self.check()
+
+        def on_acquire(self, message):
+            command = message.data.strip().lower()
+            if self.worker is None:
+                self.get_logger().warn('loupe/acquire ignored: the Loupe is not set up')
+                return
+            if command == 'start':
+                reason = self.worker.acquire_start()
+            elif command == 'start_confirmed':
+                reason = self.worker.acquire_start(confirmed=True)
+            elif command in ('stop', 'abort'):
+                reason = self.worker.acquire_abort()
+            else:
+                self.get_logger().warn(f'loupe/acquire: "{message.data}" not understood (start, stop)')
+                return
+            self.get_logger().info(f'Loupe acquisition {command}: {reason or "sent"}')
 
         def check(self):
             # The probe can take up to 1 s; run it beside the executor so status publishing never stalls
@@ -175,6 +204,7 @@ def main(args=None):
                 'proxy_error': '; '.join(f'port {f.listen_port}: {f.error}'
                                          for f in self.forwarders if f.error) or None,
                 'clients': sum(f.clients for f in self.forwarders), 'extra_ports': self.extra_ports,
+                'acq': self.worker.state() if self.worker else None,
             }
             self.publisher.publish(String(data=json.dumps(status)))
 
@@ -187,6 +217,8 @@ def main(args=None):
     finally:
         for forwarder in node.forwarders:
             forwarder.stop()
+        if node.worker:
+            node.worker.stop()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
