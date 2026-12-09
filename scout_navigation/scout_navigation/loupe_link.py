@@ -16,6 +16,11 @@ rover dashboard's Loupe pill, which links to the forwarded page.
 Acquisition: it keeps a connection to the Loupe's Worker channel (loupe_worker.LoupeWorker) and reports whether the
 Loupe is acquiring (loupe/status "acq"); "start", "start_confirmed" (after an AcqZone confirmation) or "stop" on
 loupe/acquire press the Loupe's acquire button as its own page does (the dashboard's Loupe Start / Stop).
+Messages the Loupe shows (e.g. "Timing is not Locked, Acquire aborted") are in loupe/status "acq" too.
+
+Plots: the dashboard asks for one of the Data page's plots on loupe/plot_select ({"name": "ImgProfAll", "x": w,
+"y": h}, repeated every few seconds while it is shown; "off" stops) and gets each new image of it on loupe/plot
+(sensor_msgs/CompressedImage, png, frame_id = the plot name). Without a request for 15 s the stream stops.
 
 Where the Loupe is comes from ~/.config/tem-rover/loupe.conf, written by loupe_setup.sh (LOUPE_HOST,
 LOUPE_PORT, LOUPE_SCHEME, LOUPE_EXTRA_PORTS), or from the parameters, which win when set.
@@ -123,9 +128,10 @@ class Forwarder:
 def main(args=None):
     import rclpy
     from rclpy.node import Node
+    from sensor_msgs.msg import CompressedImage
     from std_msgs.msg import String
 
-    from .loupe_worker import LoupeWorker
+    from .loupe_worker import LoupePlots, LoupeWorker
 
     class LoupeLink(Node):
         def __init__(self):
@@ -160,12 +166,19 @@ def main(args=None):
                 self.get_logger().info(f'Loupe dashboard: {self.scheme}://<this machine>:{self.listen_port}/')
             self.forwarder = self.forwarders[0] if self.forwarders else None
             # Acquisition state and Start / Stop over the Loupe's own Worker channel (straight to the Loupe)
-            self.worker = None
+            self.worker, self.plots = None, None
             worker_port = int(self.declare_parameter('worker_port', 50800).value)
             if self.host:
                 self.worker = LoupeWorker(self.host, worker_port, log=self.get_logger().info)
                 self.worker.start()
+                self.plots = LoupePlots(self.host, worker_port, log=self.get_logger().info)
+                self.plots.start()
             self.create_subscription(String, 'loupe/acquire', self.on_acquire, 10)
+            # The Data page's plots, streamed only while the dashboard shows one
+            self.plot_publisher = self.create_publisher(CompressedImage, 'loupe/plot', 1)
+            self.create_subscription(String, 'loupe/plot_select', self.on_plot_select, 10)
+            self.plot_name, self.plot_asked, self.plot_sent = None, 0.0, 0.0
+            self.create_timer(0.25, self.publish_plot)
             self.checking = threading.Lock()
             self.create_timer(2.0, self.check)
             self.check()
@@ -185,6 +198,45 @@ def main(args=None):
                 self.get_logger().warn(f'loupe/acquire: "{message.data}" not understood (start, stop)')
                 return
             self.get_logger().info(f'Loupe acquisition {command}: {reason or "sent"}')
+
+        def on_plot_select(self, message):
+            if self.plots is None:
+                return
+            text = message.data.strip()
+            if text.lower() == 'off':
+                self.plot_name = None
+                self.plots.select(None)
+                return
+            try:
+                request = json.loads(text)
+                name, width, height = str(request['name']), int(request.get('x', 900)), int(request.get('y', 600))
+            except (ValueError, KeyError, TypeError):
+                self.get_logger().warn(f'loupe/plot_select: "{text}" not understood')
+                return
+            if not name.startswith('Img'):
+                return
+            self.plot_asked = time.time()
+            if name != self.plot_name:
+                self.plot_name, self.plot_sent = name, 0.0
+            self.plots.select(name, width, height)
+
+        def publish_plot(self):
+            if self.plots is None or self.plot_name is None:
+                return
+            if time.time() - self.plot_asked > 15.0:          # nobody looking: stop the stream
+                self.plot_name = None
+                self.plots.select(None)
+                return
+            latest = self.plots.latest(self.plot_name)
+            if latest is None or latest[1] <= self.plot_sent:
+                return
+            self.plot_sent = latest[1]
+            message = CompressedImage()
+            message.header.stamp = self.get_clock().now().to_msg()
+            message.header.frame_id = self.plot_name
+            message.format = 'png'
+            message.data = latest[0]
+            self.plot_publisher.publish(message)
 
         def check(self):
             # The probe can take up to 1 s; run it beside the executor so status publishing never stalls
@@ -228,6 +280,8 @@ def main(args=None):
                                          for f in self.forwarders if f.error) or None,
                 'clients': sum(f.clients for f in self.forwarders), 'extra_ports': self.extra_ports,
                 'acq': self.worker.state() if self.worker else None,
+                'plot': {'name': self.plot_name, 'connected': bool(self.plots and self.plots.connected),
+                         'age': round(time.time() - self.plot_sent, 1) if self.plot_sent else None},
             }
             self.publisher.publish(String(data=json.dumps(status)))
 
@@ -242,6 +296,9 @@ def main(args=None):
             forwarder.stop()
         if node.worker:
             node.worker.stop()
+        if node.plots:
+            node.plots.select(None)
+            node.plots.stop()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()

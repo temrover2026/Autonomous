@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from scout_navigation.loupe_worker import LoupeWorker
+from scout_navigation.loupe_worker import LoupePlots, LoupeWorker
 
 GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 
@@ -36,13 +36,13 @@ def status_icon(tag, text, top):
 
 
 class FakeLoupe:
-    def __init__(self, abort_error=None):
+    def __init__(self, abort_error=None, timing_error=False):
         self.server = socket.socket()
         self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.server.bind(('127.0.0.1', 0))
         self.server.listen(1)
         self.port = self.server.getsockname()[1]
-        self.received, self.abort_error = [], abort_error
+        self.received, self.abort_error, self.timing_error = [], abort_error, timing_error
         threading.Thread(target=self.serve, daemon=True).start()
 
     def read_frame(self, conn):
@@ -88,8 +88,22 @@ class FakeLoupe:
                 self.received.append(message)
                 if message['event'] == 'Rpc-Get':
                     conn.sendall(frame(status_icon('Idle', 'Idle', 'Next 4')))
+                elif message['event'] == 'Rpc-MsgNotifyAll':
+                    conn.sendall(frame(json.dumps({'event': message['funcId'], 'data': {'Msgs': {
+                        'GpsK': {'Msg': 'GPS not fixed', 'Detail': '', 'Lvl': 'Warn', 'Key': 'GpsK',
+                                 'Type': 'Text'}}}})))
+                elif message['event'] == 'Rpc-ImgReq':
+                    name = message['data']['Name']
+                    if message['data']['Stop'] == 'false':
+                        png = b'\x89PNG fake ' + name.encode()
+                        conn.sendall(frame(b'IMG\0' + name.encode().ljust(12, b'\0') + png, opcode=2))
                 elif message['event'] == 'Rpc-AcquireStart':
                     conn.sendall(frame(json.dumps({'event': message['funcId'], 'data': {}})))
+                    if self.timing_error:
+                        conn.sendall(frame(json.dumps({'event': 'MsgNotifySend', 'data': {
+                            'Msg': 'Timing is not Locked, Acquire aborted', 'Detail': '', 'Lvl': 'Error',
+                            'Key': 'Tim', 'Type': 'Both'}})))
+                        continue
                     conn.sendall(frame(status_icon('Acq', 'Acquiring', 'Station 4') + ' ' * 70000))  # 64-bit length
                 elif message['event'] == 'Rpc-AcquireAbort':
                     data = {'Err': self.abort_error} if self.abort_error else {}
@@ -153,3 +167,31 @@ def test_without_a_connection_nothing_is_sent():
     worker = LoupeWorker('127.0.0.1', 1, log=lambda message: None)    # nothing listens on port 1
     assert worker.acquire_start() == 'not connected to the Loupe'
     assert worker.state()['last_command']['ok'] is False
+
+
+def test_messages_the_loupe_shows_are_reported(worker_for):
+    loupe = FakeLoupe(timing_error=True)
+    worker = worker_for(loupe)
+    assert wait_for(lambda: [m['msg'] for m in worker.state()['messages']] == ['GPS not fixed'])
+    worker.acquire_start()
+    assert wait_for(lambda: len(worker.state()['messages']) == 2)
+    newest = worker.state()['messages'][-1]
+    assert newest['msg'] == 'Timing is not Locked, Acquire aborted' and newest['level'] == 'Error'
+    assert worker.state()['acquiring'] is False                   # the Loupe accepted the call, then aborted
+
+
+def test_plots_arrive_by_name():
+    loupe = FakeLoupe()
+    plots = LoupePlots('127.0.0.1', loupe.port, log=lambda message: None)
+    plots.start()
+    try:
+        assert wait_for(lambda: plots.connected)
+        plots.select('ImgDecayAll', 640, 480)
+        assert wait_for(lambda: plots.latest('ImgDecayAll') is not None)
+        assert plots.latest('ImgDecayAll')[0] == b'\x89PNG fake ImgDecayAll'
+        request = [m for m in loupe.received if m['event'] == 'Rpc-ImgReq'][0]
+        assert request['data'] == {'Name': 'ImgDecayAll', 'Stop': 'false', 'x': 640, 'y': 480}
+        plots.select(None)
+        assert wait_for(lambda: any(m['event'] == 'Rpc-ImgReq' and m['data']['Stop'] == 'true' for m in loupe.received))
+    finally:
+        plots.stop()

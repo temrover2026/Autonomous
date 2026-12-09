@@ -11,6 +11,7 @@
      sensors/status (sensor_switch): IMU and LiDAR On / Off, which publish sensors/select ("imu on", "lidar off", ...).
      Test lines publish survey_plan (JSON: lines, length, spacing, side, headland).
      loupe/status (loupe_link): the Loupe pill and its acquisition state; Start / Stop publish loupe/acquire.
+     loupe/plot (loupe_link): the EM Loupe's Data page plot chosen on the map panel (asked for on loupe/plot_select).
      loupe/status (loupe_link): the Loupe pill, which links to the Loupe's own dashboard on port 8090.
      Writes: survey_mode (Start / Pause), emergency_stop, reset_heading (Reset orientation) and
      path_log/save (Save summary and plot now). -->
@@ -85,6 +86,19 @@
   .seg button:disabled { cursor: not-allowed; }
   .seg button:disabled:not(.active):not(.switching) { opacity: .5; }
   .seg.error { border-color: var(--red); }
+  /* Map | Loupe plot switch on the map panel; the plot covers the map while shown */
+  .maptabs { position: absolute; top: 7px; right: 12px; z-index: 2; display: flex; gap: 8px; align-items: center; }
+  .maptabs .seg button { font-size: 12px; padding: 4px 12px; }
+  .maptabs select { font: inherit; font-size: 12px; padding: 3px 6px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--card); color: var(--text); }
+  #plotView { position: absolute; inset: 36px 12px 12px 12px; z-index: 1; background: #fff; display: flex;
+    align-items: center; justify-content: center; border-radius: 8px; }
+  #plotView[hidden] { display: none; }
+  #plotImg { max-width: 100%; max-height: 100%; object-fit: contain; }
+  #plotNote { position: absolute; color: var(--muted); font-size: 13px; }
+  .loupemsg { background: #fbebeb; border: 1px solid #f1b5b0; color: #8c1d18; border-radius: 10px; padding: 8px 11px;
+    font-size: 13px; }
+  .loupemsg[hidden] { display: none; }
   .lines { border-top: 1px solid var(--border); padding-top: 12px; display: flex; flex-direction: column; gap: 8px; }
   #linesToggle { background: none; color: var(--text); padding: 0; text-align: left; font-size: 11px; font-weight: 500;
     text-transform: uppercase; letter-spacing: .06em; }
@@ -143,6 +157,11 @@
     <div class="card" id="map">
       <span class="k">Survey lines and Rover, Tx, Rx tracks · scroll to zoom, drag to pan, double-click to reset</span>
       <canvas id="mapCanvas"></canvas>
+      <div class="maptabs">
+        <select id="plotName" hidden title="Which of the EM Loupe's Data page plots"></select>
+        <div class="seg" id="viewSeg"><button id="viewMap" class="active">Map</button><button id="viewPlot">Loupe plot</button></div>
+      </div>
+      <div id="plotView" hidden><img id="plotImg" alt=""><div id="plotNote">Waiting for the Loupe's plot…</div></div>
     </div>
     <div class="card plots">
       <button id="imuTab" title="Show or hide the IMU Kalman heading from magnetic north">▸ IMU · magnetic north</button>
@@ -157,6 +176,7 @@
   <aside>
     <div class="card" id="camera"><img id="video" alt=""></div>
     <div class="card status">
+      <div class="loupemsg" id="loupeMsg" hidden></div>
       <div class="state"><i id="stateDot"></i><span id="stateText">No link</span><small id="modeText"></small></div>
       <div class="grid">
         <div><div class="k">Line</div><div class="v" id="line">—</div></div>
@@ -337,6 +357,15 @@ function renderLoupeAcq(acq) {
     : !acq.connected ? `Loupe acquisition: not connected (${acq.error || 'connecting'})`
     : failed ? `Last ${last.command} failed: ${last.error}`
     : `Loupe ${acq.acquiring ? 'acquiring' : 'idle'}${acq.next ? ' · ' + acq.next : ''}${acq.detail ? ' · ' + acq.detail : ''}`;
+  // What the Loupe shows as an error or warning (e.g. "Timing is not Locked, Acquire aborted")
+  const banner = document.getElementById('loupeMsg');
+  const shown = live ? (acq.messages || []).filter(m => /err|warn/i.test(m.level)) : [];
+  banner.hidden = !shown.length;
+  if (shown.length) {
+    const newest = shown[shown.length - 1];
+    banner.textContent = `EM Loupe: ${newest.msg}` + (shown.length > 1 ? ` (+${shown.length - 1} more)` : '');
+    banner.title = shown.map(m => `${m.level}: ${m.msg}${m.detail ? ' — ' + m.detail : ''}`).join('\n');
+  }
   // The Loupe asks to confirm (AcqZone): pass the question on once, as its own page would
   if (live && acq.confirm && acq.confirm !== loupeConfirmAsked) {
     loupeConfirmAsked = acq.confirm;
@@ -345,6 +374,51 @@ function renderLoupeAcq(acq) {
     }
   }
 }
+// The EM Loupe's Data page plots on the map panel (loupe_link streams the chosen one while it is shown)
+const plotSelect = topic('/loupe/plot_select', 'std_msgs/String');
+const LOUPE_PLOTS = [['ImgProfAll', 'Profile (all)'], ['ImgProfX', 'Profile X'], ['ImgProfZ', 'Profile Z'],
+                     ['ImgDecayAll', 'Decay (all)'], ['ImgDecayX', 'Decay X'], ['ImgDecayZ', 'Decay Z'],
+                     ['ImgStk', 'Stack'], ['ImgCDI', 'CDI'], ['ImgScope', 'Scope'], ['ImgNav', 'Navigation']];
+const plotState = { shown: false, name: 'ImgProfAll', at: 0 };
+try { plotState.name = localStorage.getItem('loupePlot') || plotState.name; } catch (e) { /* default plot */ }
+const plotNameElem = document.getElementById('plotName');
+for (const [name, label] of LOUPE_PLOTS) plotNameElem.add(new Option(label, name, false, name === plotState.name));
+function askPlot() {
+  if (!plotState.shown) return;
+  const view = document.getElementById('plotView'), dpr = window.devicePixelRatio || 1;
+  plotSelect.publish({ data: JSON.stringify({ name: plotState.name, x: Math.round(view.clientWidth * dpr),
+                                              y: Math.round(view.clientHeight * dpr) }) });
+}
+function showPlot(shown) {
+  plotState.shown = shown;
+  document.getElementById('plotView').hidden = !shown;
+  plotNameElem.hidden = !shown;
+  document.getElementById('viewMap').classList.toggle('active', !shown);
+  document.getElementById('viewPlot').classList.toggle('active', shown);
+  if (shown) askPlot(); else plotSelect.publish({ data: 'off' });
+}
+document.getElementById('viewMap').onclick = () => showPlot(false);
+document.getElementById('viewPlot').onclick = () => showPlot(true);
+plotNameElem.onchange = () => {
+  plotState.name = plotNameElem.value;
+  try { localStorage.setItem('loupePlot', plotState.name); } catch (e) { /* not remembered */ }
+  document.getElementById('plotImg').removeAttribute('src');
+  plotState.at = 0;
+  askPlot();
+};
+setInterval(askPlot, 5000);
+topic('/loupe/plot', 'sensor_msgs/CompressedImage').subscribe(m => {
+  if (!plotState.shown || m.header.frame_id !== plotState.name) return;
+  document.getElementById('plotImg').src = `data:image/png;base64,${m.data}`;
+  plotState.at = Date.now();
+});
+setInterval(() => {
+  if (!plotState.shown) return;
+  const l = seen.loupeStatus, reachable = l && Date.now() - (seen.loupe || 0) < STALE_MS && l.reachable;
+  const note = document.getElementById('plotNote');
+  note.hidden = !!plotState.at && reachable;
+  note.textContent = !reachable ? 'The EM Loupe is not connected' : 'Waiting for the Loupe\'s plot…';
+}, 1000);
 document.getElementById('loupeStart').onclick = () => {
   if (confirm('Start an EM Loupe acquisition now?\n\nThe Tx loop is energised and the data goes into the Loupe\'s current project.')) {
     loupeAcquire.publish({ data: 'start' });

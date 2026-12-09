@@ -10,6 +10,13 @@ channel (/Worker/ws_Worker) carries, as JSON text messages (seen from the page o
     Loupe -> page  {"event": "StatusIcon", "data": {"Val": {"Acquire": {"Tag": "Idle" | "Acq", "Text": "Idle",
                    "TextTop": "Next 4", "Mode": ..., "Detail": ...}, "GPS Status": {...}, ...}}}
                    {"event": "<funcId>", "data": {...}}   the answer to a call; {"Err": ...} when it failed
+                   {"event": "MsgNotifySend", "data": {"Msg", "Detail", "Lvl", "Key", "Type"}}  a message (after
+                   Rpc-MsgNotifyAll, which also returns those showing); "MsgNotifyCancel" {"Key"} clears one;
+                   {"event": "Confirm", "data": {...}} a question the page shows as a dialog (e.g. AcqZone)
+Its "Project" channel (/Project/ws_Project) sends the plots of the Data page (explore.php) as PNG images:
+    page -> Loupe  Rpc-ImgReq {"Name": "ImgProfAll", "Stop": "false", "x": <width>, "y": <height>}
+    Loupe -> page  binary: "IMG" padded to 4 bytes, the plot name padded to 12 bytes, then the PNG; again each
+                   time the plot changes. Names: ImgNav, ImgStk, ImgDecayAll/X/Z, ImgProfAll/X/Z, ImgCDI, ImgScope.
 This is the Loupe's private protocol, not a published API: a firmware update may change it, so anything not
 understood is reported (state "unknown", last events) rather than guessed.
 
@@ -89,7 +96,7 @@ class WebSocket:
         return fin, opcode, payload
 
     def receive(self):
-        """The next text message (str), or None for a binary message; raises socket.timeout when none came.
+        """The next message: str for text, bytes for binary (the plots); raises socket.timeout when none came.
 
         Only complete frames are taken from the buffer, so a timeout part-way through a frame loses nothing.
         """
@@ -117,7 +124,7 @@ class WebSocket:
                 continue
             data, kind = b''.join(self.fragments), self.fragment_opcode
             self.fragments, self.fragment_opcode = [], None
-            return data.decode(errors='replace') if kind == 1 else None
+            return data.decode(errors='replace') if kind == 1 else data
 
     def close(self):
         try:
@@ -126,22 +133,16 @@ class WebSocket:
             pass
 
 
-class LoupeWorker:
-    """Keeps a connection to the Loupe's Worker channel; state and commands are safe to use from other threads."""
+class LoupeChannel:
+    """One WebSocket channel to the Loupe, reconnecting by itself; subclasses handle what arrives."""
 
-    def __init__(self, host, port=50800, path=PATH, log=print):
+    def __init__(self, host, port, path, log=print):
         self.host, self.port, self.path, self.log = host, port, path, log
         self.lock = threading.Lock()
         self.connected, self.error = False, ''
-        self.acquire = None               # the Loupe's Acquire status icon: Tag, Text, TextTop, Mode, Detail
-        self.last_command = None          # {'command', 'ok', 'error', 'at'}
-        self.confirm = None               # text of a confirmation the Loupe asks for (e.g. AcqZone), or None
-        self.events = []                  # last event names seen, for diagnosis
-        self.socket, self.calls, self.call_id = None, {}, 0
-        self.running = False
+        self.socket, self.call_id, self.running = None, 0, False
         self.thread = threading.Thread(target=self.run, daemon=True)
 
-    # ------------------------------------------------------------------ public
     def start(self):
         self.running = True
         self.thread.start()
@@ -152,76 +153,28 @@ class LoupeWorker:
             self.socket.close()
         self.thread.join(3.0)
 
-    def state(self):
-        """Everything the dashboard needs, as a plain dict."""
-        with self.lock:
-            acquire = dict(self.acquire) if self.acquire else None
-            tag = acquire.get('Tag') if acquire else None
-            return {'connected': self.connected, 'error': self.error,
-                    'acquiring': tag == 'Acq' if tag in ('Acq', 'Idle') else None, 'tag': tag,
-                    'text': acquire.get('Text', '') if acquire else '',
-                    'next': acquire.get('TextTop', '') if acquire else '',
-                    'detail': acquire.get('Detail', '') if acquire else '',
-                    'last_command': dict(self.last_command) if self.last_command else None,
-                    'confirm': self.confirm, 'events': list(self.events[-8:])}
-
-    def acquire_start(self, confirmed=False):
-        """The Loupe page's acquire button while idle; confirmed answers an AcqZone confirmation."""
-        with self.lock:
-            self.confirm = None
-        return self.call('AcquireStart', {'Val': bool(confirmed)}, 'start')
-
-    def acquire_abort(self):
-        """The Loupe page's acquire button while acquiring."""
-        return self.call('AcquireAbort', None, 'abort')
-
-    # ------------------------------------------------------------------ protocol
-    def call(self, function, data, label=None):
-        """Sends Rpc-<function>; returns '' when sent, or why not."""
+    def send_rpc(self, function, data):
+        """Sends Rpc-<function>; returns (funcId, '') when sent, or (funcId, why not)."""
         with self.lock:
             sock = self.socket if self.connected else None
             self.call_id += 1
             func_id = f'Rpc-{function}-Func-{self.call_id}'
-            if label:
-                self.calls[func_id] = label
-                self.last_command = {'command': label, 'ok': None, 'error': '', 'at': time.time()}
         if sock is None:
-            reason = 'not connected to the Loupe'
-            if label:
-                with self.lock:
-                    self.last_command.update(ok=False, error=reason)
-            return reason
+            return func_id, 'not connected to the Loupe'
         try:
             sock.send(json.dumps({'event': f'Rpc-{function}', 'data': data, 'funcId': func_id}))
         except OSError as error:
-            if label:
-                with self.lock:
-                    self.last_command.update(ok=False, error=str(error))
-            return str(error)
-        return ''
+            return func_id, str(error)
+        return func_id, ''
 
-    def handle(self, text):
-        if text == '__pong__':
-            return
-        try:
-            message = json.loads(text)
-            event, data = message.get('event', ''), message.get('data')
-        except (ValueError, AttributeError):
-            return
-        with self.lock:
-            self.events = (self.events + [event])[-20:]
-            if event == 'StatusIcon' and isinstance(data, dict) and isinstance(data.get('Val'), dict):
-                if 'Acquire' in data['Val']:
-                    self.acquire = data['Val']['Acquire']
-            base = event[:-len('_Yield')] if event.endswith('_Yield') else event
-            if base in self.calls:
-                label = self.calls.pop(base) if not event.endswith('_Yield') else self.calls[base]
-                error = data.get('Err') if isinstance(data, dict) else None
-                if label and self.last_command and self.last_command['command'] == label:
-                    self.last_command.update(ok=not error, error=str(error) if error else '')
-            # A confirmation the page would show as a dialog (AcqZone: acquiring outside the planned zone)
-            if 'AcqZone' in text and self.confirm is None:
-                self.confirm = (json.dumps(data)[:200] if data is not None else 'The Loupe asks to confirm (AcqZone)')
+    def on_connect(self):
+        pass
+
+    def handle_text(self, text):
+        pass
+
+    def handle_binary(self, data):
+        pass
 
     def run(self):
         while self.running:
@@ -235,8 +188,8 @@ class LoupeWorker:
             sock.sock.settimeout(1.0)
             with self.lock:
                 self.socket, self.connected, self.error = sock, True, ''
-            self.log(f'Loupe Worker channel connected ({self.host}:{self.port})')
-            self.call('Get', {'Structs': ['StatusIcon']})
+            self.log(f'Loupe {self.path} connected ({self.host}:{self.port})')
+            self.on_connect()
             last_ping = time.time()
             try:
                 while self.running:
@@ -244,11 +197,14 @@ class LoupeWorker:
                         sock.send('__ping__')
                         last_ping = time.time()
                     try:
-                        text = sock.receive()
+                        message = sock.receive()
                     except socket.timeout:
                         continue
-                    if text is not None:
-                        self.handle(text)
+                    if isinstance(message, str):
+                        if message != '__pong__':
+                            self.handle_text(message)
+                    else:
+                        self.handle_binary(message)
             except (OSError, ConnectionError) as error:
                 with self.lock:
                     self.error = str(error)
@@ -257,5 +213,134 @@ class LoupeWorker:
                 with self.lock:
                     self.connected, self.socket = False, None
             if self.running:
-                self.log(f'Loupe Worker channel lost: {self.error}; reconnecting')
+                self.log(f'Loupe {self.path} lost: {self.error}; reconnecting')
                 time.sleep(2.0)
+
+
+class LoupeWorker(LoupeChannel):
+    """The Worker channel: acquisition state, Start / Abort, messages and confirmations."""
+
+    def __init__(self, host, port=50800, path=PATH, log=print):
+        super().__init__(host, port, path, log)
+        self.acquire = None               # the Loupe's Acquire status icon: Tag, Text, TextTop, Mode, Detail
+        self.last_command = None          # {'command', 'ok', 'error', 'at'}
+        self.confirm = None               # a question the Loupe asks (Confirm event), or None
+        self.messages = {}                # Key -> {'msg', 'detail', 'level', 'at'}: what the Loupe shows now
+        self.events = []                  # last event names seen, for diagnosis
+        self.calls = {}                   # funcId -> label of a command waiting for its answer
+
+    def state(self):
+        """Everything the dashboard needs, as a plain dict."""
+        with self.lock:
+            acquire = dict(self.acquire) if self.acquire else None
+            tag = acquire.get('Tag') if acquire else None
+            messages = sorted(self.messages.values(), key=lambda m: m['at'])[-5:]
+            return {'connected': self.connected, 'error': self.error,
+                    'acquiring': tag == 'Acq' if tag in ('Acq', 'Idle') else None, 'tag': tag,
+                    'text': acquire.get('Text', '') if acquire else '',
+                    'next': acquire.get('TextTop', '') if acquire else '',
+                    'detail': acquire.get('Detail', '') if acquire else '',
+                    'last_command': dict(self.last_command) if self.last_command else None,
+                    'confirm': self.confirm, 'messages': messages, 'events': list(self.events[-8:])}
+
+    def acquire_start(self, confirmed=False):
+        """The Loupe page's acquire button while idle; confirmed answers its confirmation (AcqZone)."""
+        with self.lock:
+            self.confirm = None
+        return self.command('AcquireStart', {'Val': bool(confirmed)}, 'start')
+
+    def acquire_abort(self):
+        """The Loupe page's acquire button while acquiring."""
+        return self.command('AcquireAbort', None, 'abort')
+
+    def command(self, function, data, label):
+        func_id, reason = self.send_rpc(function, data)
+        with self.lock:
+            self.last_command = {'command': label, 'ok': False if reason else None, 'error': reason,
+                                 'at': time.time()}
+            if not reason:
+                self.calls[func_id] = label
+        return reason
+
+    def on_connect(self):
+        self.send_rpc('Get', {'Structs': ['StatusIcon']})
+        func_id, _ = self.send_rpc('MsgNotifyAll', None)
+        with self.lock:
+            self.calls[func_id] = 'messages'
+
+    def add_message(self, data):
+        if isinstance(data, dict) and data.get('Type', 'Text') != 'Voice' and data.get('Msg'):
+            key = str(data.get('Key', data.get('Msg')))
+            self.messages[key] = {'msg': data.get('Msg', ''), 'detail': data.get('Detail', ''),
+                                  'level': data.get('Lvl', ''), 'at': time.time()}
+
+    def handle_text(self, text):
+        try:
+            message = json.loads(text)
+            event, data = message.get('event', ''), message.get('data')
+        except (ValueError, AttributeError):
+            return
+        with self.lock:
+            self.events = (self.events + [event])[-20:]
+            if event == 'StatusIcon' and isinstance(data, dict) and isinstance(data.get('Val'), dict):
+                if 'Acquire' in data['Val']:
+                    self.acquire = data['Val']['Acquire']
+            elif event == 'MsgNotifySend':
+                self.add_message(data)
+            elif event == 'MsgNotifyCancel' and isinstance(data, dict):
+                self.messages.pop(str(data.get('Key')), None)
+            elif event == 'Confirm':
+                self.confirm = json.dumps(data)[:300] if data is not None else 'The Loupe asks to confirm'
+            base = event[:-len('_Yield')] if event.endswith('_Yield') else event
+            if base in self.calls:
+                label = self.calls[base] if event.endswith('_Yield') else self.calls.pop(base)
+                if label == 'messages':
+                    for item in ((data or {}).get('Msgs') or {}).values():
+                        self.add_message(item)
+                else:
+                    error = data.get('Err') if isinstance(data, dict) else None
+                    if self.last_command and self.last_command['command'] == label:
+                        self.last_command.update(ok=not error, error=str(error) if error else '')
+
+
+class LoupePlots(LoupeChannel):
+    """The Project channel: the Data page's plots as PNG images, for the plot the dashboard has chosen."""
+
+    HEADER = 16                           # "IMG" in 4 bytes, the plot name in 12, then the PNG
+
+    def __init__(self, host, port=50800, path='/Project/ws_Project', log=print):
+        super().__init__(host, port, path, log)
+        self.wanted = None                # (name, width, height) to stream, or None
+        self.images = {}                  # name -> (png bytes, time)
+
+    def select(self, name, width=900, height=600):
+        """Stream this plot (None stops); sent at once when connected, else on connecting."""
+        width, height = int(max(200, min(width, 2000))), int(max(150, min(height, 2000)))
+        wanted = (name, width, height) if name else None
+        with self.lock:
+            previous, self.wanted = self.wanted, wanted
+        if previous and (not wanted or previous[0] != wanted[0]):
+            self.send_rpc('ImgReq', {'Name': previous[0], 'Stop': 'true', 'x': previous[1], 'y': previous[2]})
+        if wanted and wanted != previous:
+            self.request()
+
+    def request(self):
+        with self.lock:
+            wanted = self.wanted
+        if wanted:
+            self.send_rpc('ImgReq', {'Name': wanted[0], 'Stop': 'false', 'x': wanted[1], 'y': wanted[2]})
+
+    def on_connect(self):
+        self.request()
+
+    def handle_binary(self, data):
+        if len(data) <= self.HEADER or not data.startswith(b'IMG'):
+            return
+        name = data[4:self.HEADER].split(b'\0', 1)[0].decode(errors='replace')
+        with self.lock:
+            self.images[name] = (data[self.HEADER:], time.time())
+
+    def latest(self, name):
+        """(png bytes, time) of the newest image of this plot, or None."""
+        with self.lock:
+            return self.images.get(name)
