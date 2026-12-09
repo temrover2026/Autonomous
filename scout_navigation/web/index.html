@@ -327,7 +327,10 @@ function renderConnections() {
     if (st && !st.on) return ['', `${label} · off`];
     return ['', `${label} · no data`];
   };
-  if (fresh(seen.imu)) setStatusPill('imuPill', 'on', 'IMU'); else setStatusPill('imuPill', ...sensorText('imu', 'IMU'));
+  const imuDistrusted = state.status && state.status.imu_trusted === false;
+  if (fresh(seen.imu) && imuDistrusted) setStatusPill('imuPill', 'warn', 'IMU · not turning (chassis used)');
+  else if (fresh(seen.imu)) setStatusPill('imuPill', 'on', 'IMU');
+  else setStatusPill('imuPill', ...sensorText('imu', 'IMU'));
   if (fresh(seen.lidar || 0)) setStatusPill('lidarPill', 'on', 'LiDAR');
   else setStatusPill('lidarPill', ...sensorText('lidar', 'LiDAR'));
   const rtkOff = seen.rtkStatus && fresh(seen.rtkSwitch || 0) && seen.rtkStatus.stage === 'off';

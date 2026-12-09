@@ -133,3 +133,18 @@ def test_saved_test_lines_return_at_the_next_start_with_the_same_site(ros, tmp_p
     fresh = site_navigator(tmp_path)
     assert fresh.plan()['lines'] == 3
     fresh.destroy_node()
+
+
+def test_an_imu_that_does_not_turn_with_the_rover_is_set_aside(navigator):
+    """The IMU on the bench reads zero while the chassis spins (seen 9 Dec): the chassis yaw rate is used."""
+    for step in range(30):                                # 1.5 s of the chassis turning, the IMU still
+        navigator.on_imu(imu(0.0))
+        navigator.on_odometry(odometry(-0.49))
+        navigator.imu_disagree_since = navigator.imu_disagree_since and (
+            navigator.imu_disagree_since - Duration(seconds=0.05))   # 50 ms per step without sleeping
+    assert not navigator.imu_trusted and navigator.yaw_rate == pytest.approx(-0.49)
+    navigator.on_imu(imu(-0.45))                          # mounted again: it turns with the chassis
+    navigator.on_odometry(odometry(-0.49))
+    assert navigator.imu_trusted
+    navigator.on_imu(imu(-0.45))
+    assert navigator.yaw_rate == pytest.approx(-0.45)

@@ -70,6 +70,10 @@ PARAMETERS = [
     ('wait_mid_turn', False),
     # The IMU yaw rate counts as lost after imu_timeout s; the chassis yaw rate stands in until it is back
     ('imu_timeout', 0.5),
+    # IMU that does not turn with the rover (loose, on the bench): the chassis turning faster than imu_check_rate
+    # (rad/s) while the IMU reads under imu_still_rate for imu_check_time s stops it being trusted for the yaw
+    # rate, until it turns again with the chassis
+    ('imu_check_rate', 0.2), ('imu_still_rate', 0.05), ('imu_check_time', 1.0),
     # Test lines from the dashboard are saved per site file and used again at the next start with that site
     ('plan_file', '~/.config/tem-rover/test_lines.json'), ('site_file', ''),
     # turn_radius 0 = spot turns, > 0 = driven U-turns; headland = extra run past each line end (m)
@@ -147,6 +151,10 @@ class SurveyNavigator(Node):
         self.imu_at = None
         self.chassis_yaw_rate = 0.0
         self.imu_lost_logged = False
+        # Latest IMU yaw rate, whether it is trusted, and since when it has disagreed with the chassis
+        self.imu_yaw_rate = 0.0
+        self.imu_trusted = True
+        self.imu_disagree_since = None
         self.commanded_speed = 0.0
         # Speed and yaw rate as measured by the chassis or the IMU
         self.measured_speed = 0.0
@@ -275,6 +283,8 @@ class SurveyNavigator(Node):
             'line': self.current_line(),
             'waiting_at_line_start': self.mode == 'idle' and self.waited_line == self.current_line() > 1,
             'started': self.survey_started, 'plan': self.plan(), 'imu_fresh': self.imu_fresh(),
+            'yaw_source': 'imu' if self.imu_fresh() and self.imu_trusted else 'chassis',
+            'imu_trusted': self.imu_trusted,
             'waiting_mid_turn': self.mode == 'idle' and self.waited_turn is not None
             and self.waited_turn == self.turn_first_step(),
             'lines': len(self.line_starts()),
@@ -534,11 +544,34 @@ class SurveyNavigator(Node):
         """Chassis speed, used to predict the motion between GNSS fixes; its yaw rate stands in without the IMU."""
         self.measured_speed = message.twist.twist.linear.x
         self.chassis_yaw_rate = message.twist.twist.angular.z
-        if not self.imu_fresh():
+        self.check_imu_turns()
+        if not self.imu_fresh() or not self.imu_trusted:
             if not self.imu_lost_logged and self.imu_at is not None:
                 self.get_logger().warn('IMU yaw rate lost: using the chassis yaw rate until it is back')
             self.imu_lost_logged = self.imu_at is not None
             self.yaw_rate = self.chassis_yaw_rate
+
+    def check_imu_turns(self):
+        """Stops trusting an IMU that stays still while the chassis clearly turns; trusts it again once it turns."""
+        if not self.imu_fresh():
+            self.imu_disagree_since = None
+            return
+        chassis_turning = abs(self.chassis_yaw_rate) > self.settings['imu_check_rate']
+        imu_still = abs(self.imu_yaw_rate) < self.settings['imu_still_rate']
+        now = self.get_clock().now()
+        if chassis_turning and imu_still:
+            if self.imu_disagree_since is None:
+                self.imu_disagree_since = now
+            elif self.imu_trusted and \
+                    (now - self.imu_disagree_since).nanoseconds * 1e-9 > self.settings['imu_check_time']:
+                self.imu_trusted = False
+                self.get_logger().warn('The chassis turns but the IMU does not (loose or not on the rover?): '
+                                       'using the chassis yaw rate')
+            return
+        self.imu_disagree_since = None
+        if not self.imu_trusted and chassis_turning and not imu_still:
+            self.imu_trusted = True
+            self.get_logger().info('The IMU turns with the rover again: using the IMU yaw rate')
 
     def imu_fresh(self):
         """True when an IMU yaw rate arrived within imu_timeout."""
@@ -556,7 +589,9 @@ class SurveyNavigator(Node):
             self.get_logger().info('IMU yaw rate back')
             self.imu_lost_logged = False
         self.imu_at = self.get_clock().now()
-        self.yaw_rate = message.angular_velocity.z
+        self.imu_yaw_rate = message.angular_velocity.z
+        if self.imu_trusted:
+            self.yaw_rate = message.angular_velocity.z
         self.attitude = roll_pitch(message.orientation)
 
     def on_scan(self, message):
